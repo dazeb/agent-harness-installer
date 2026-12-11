@@ -17,7 +17,9 @@ What is *not* part of Actions is the commit status API, and that is enough to ke
 `--dry-run --backend {vendor,mise}` plans, the interactive picker (piped `q`/`1`/`2`, plus
 `--no-input`), a `--fix-path` → `--restore` round-trip, regressions for the audit findings (a dry
 run never bootstraps mise, `--check --upgrade`, `--only`/`--skip` typos, restore snapshotting
-created files, SIGTERM stopping the detached installer), and the usage-error rejections.
+created files, SIGTERM stopping the detached installer), the `--tailscale` step against stubbed `sudo`/`tailscale`/`ufw` (install, the login link, firewall
+only after the connection, inactive ufw left off, SSH opened before enabling ufw, no-sudo and
+login-timeout failure paths, read-only `--check`), and the usage-error rejections.
 `.github/workflows/ci.yml` and `ci/run-gate.sh` both end up running it, so the verdict is identical
 either way.
 

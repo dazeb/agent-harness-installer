@@ -330,6 +330,214 @@ else
     bad "no hint after a 'no versions found' failure" "$WORK/mise-hint.log"
 fi
 
+# --- tailscale step ---------------------------------------------------------
+# Everything runs against stubs: sudo, tailscale, ufw, ss and curl are fakes that
+# log into one shared file, so the order of events is checkable. PURE is a PATH of
+# the system tools minus the five commands we fake, so "tailscale not installed"
+# is true even on a box that has it.
+TSB="$WORK/ts"
+PURE="$TSB/pure"
+mkdir -p "$PURE"
+for f in /usr/bin/*; do
+    case ${f##*/} in
+        tailscale|tailscaled|ufw|sudo|ss|systemctl) ;;
+        *) ln -s "$f" "$PURE/${f##*/}" ;;
+    esac
+done
+
+# ts_stage NAME TS_STATE UFW_STATE [installed] — a fresh fake box in $TSB/NAME.
+ts_stage() {
+    local d="$TSB/$1" installed=${4:-}
+    mkdir -p "$d/bin" "$d/later" "$d/home"
+    printf '%s\n' "$2" >"$d/state"
+    printf '%s\n' "$3" >"$d/ufwstate"
+    : >"$d/calls.log"; : >"$d/rules"
+    cat >"$d/bin/sudo" <<'STUBEOF'
+#!/bin/bash
+echo "sudo $*" >>"$STUB_DIR/calls.log"
+if [ "${1:-}" = -n ]; then
+    shift
+    [ "${STUB_NOSUDO:-0}" = 1 ] && exit 1
+fi
+case ${1:-} in
+    -v|true) [ "${STUB_NOSUDO:-0}" = 1 ] && exit 1; exit 0 ;;
+esac
+exec "$@"
+STUBEOF
+    cat >"$d/later/tailscale" <<'STUBEOF'
+#!/bin/bash
+case "${1:-}" in
+    version) echo 1.99.0 ;;
+    ip)      echo 100.64.0.7 ;;
+    status)  printf '{\n  "BackendState": "%s",\n  "Self": {}\n}\n' "$(cat "$STUB_DIR/state")" ;;
+    up)
+        echo "tailscale up" >>"$STUB_DIR/calls.log"
+        printf '\nTo authenticate, visit:\n\n\thttps://login.tailscale.com/a/TESTLINK123\n\n' >&2
+        sleep "${STUB_UP_SLEEP:-2}"
+        echo Running >"$STUB_DIR/state"
+        echo "tailscale up done" >>"$STUB_DIR/calls.log"
+        ;;
+esac
+STUBEOF
+    cat >"$d/bin/ufw" <<'STUBEOF'
+#!/bin/bash
+case "${1:-}" in
+    status)    echo "Status: $(cat "$STUB_DIR/ufwstate")" ;;
+    show)      sed 's/^/ufw allow /' "$STUB_DIR/rules" ;;
+    allow)     shift; echo "ufw allow $*" >>"$STUB_DIR/calls.log"; echo "$*" >>"$STUB_DIR/rules" ;;
+    --force)   echo "ufw enable" >>"$STUB_DIR/calls.log"; echo active >"$STUB_DIR/ufwstate" ;;
+esac
+STUBEOF
+    cat >"$d/bin/ss" <<'STUBEOF'
+#!/bin/bash
+echo 'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
+STUBEOF
+    # The fake install.sh "installs" the tailscale stub into the box.
+    cat >"$d/bin/curl" <<STUBEOF
+#!/bin/bash
+echo "curl \$*" >>"$d/curl.log"
+out=""
+while [ \$# -gt 0 ]; do [ "\$1" = -o ] && { out=\$2; shift; }; shift; done
+printf '#!/bin/sh\ncp "%s/later/tailscale" "%s/bin/tailscale"\n' "$d" "$d" >"\$out"
+STUBEOF
+    chmod +x "$d/bin/"* "$d/later/tailscale"
+    [ "$installed" = installed ] && cp "$d/later/tailscale" "$d/bin/tailscale"
+    : >"$d/curl.log"
+}
+
+# ts_run NAME [extra env VAR=val ...] -- ARGS... — one run against that fake box.
+ts_run() {
+    local d="$TSB/$1" extra=(); shift
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do extra+=("$1"); shift; done
+    shift
+    env -i "HOME=$d/home" "TMPDIR=$d" "PATH=$d/bin:$PURE" "SHELL=/bin/bash" "TERM=dumb" \
+        "STUB_DIR=$d" "${extra[@]}" ./"$SCRIPT" --skip claude,codex,opencode,gemini,amp,pi "$@"
+}
+
+begin "--tailscale --dry-run plans every step and runs nothing"
+ts_stage dry NeedsLogin inactive
+ts_run dry -- --dry-run --tailscale >"$WORK/ts-dry.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    bad "dry run exited $rc" "$WORK/ts-dry.log"
+elif ! grep -q 'would install Tailscale' "$WORK/ts-dry.log" ||
+     ! grep -q 'would run: sudo tailscale up' "$WORK/ts-dry.log" ||
+     ! grep -q 'sudo ufw allow in on tailscale0' "$WORK/ts-dry.log"; then
+    bad "plan is missing the install / login / firewall steps" "$WORK/ts-dry.log"
+elif [ -s "$TSB/dry/calls.log" ] || [ -s "$TSB/dry/curl.log" ]; then
+    bad "dry run executed something: $(head -n1 "$TSB/dry/calls.log" "$TSB/dry/curl.log")" "$WORK/ts-dry.log"
+else
+    pass "planned install + login link + ufw rules; no sudo, no download"
+fi
+
+begin "--tailscale: install, show the login link, firewall only after connected"
+ts_stage full NeedsLogin active
+ts_run full -- --no-input --tailscale >"$WORK/ts-full.log" 2>&1
+rc=$?
+up_done=$(grep -n '^tailscale up done$' "$TSB/full/calls.log" | head -n1 | cut -d: -f1)
+first_fw=$(grep -n '^ufw allow' "$TSB/full/calls.log" | head -n1 | cut -d: -f1)
+if [ "$rc" -ne 0 ]; then
+    bad "exited $rc" "$WORK/ts-full.log"
+elif ! grep -q 'https://login.tailscale.com/a/TESTLINK123' "$WORK/ts-full.log"; then
+    bad "the login link was never shown to the user" "$WORK/ts-full.log"
+elif [ ! -x "$TSB/full/bin/tailscale" ]; then
+    bad "the installer was not run" "$WORK/ts-full.log"
+elif [ -z "$up_done" ] || [ -z "$first_fw" ] || [ "$first_fw" -le "$up_done" ]; then
+    bad "firewall rules were not applied after the connection (up done: ${up_done:-none}, first rule: ${first_fw:-none})" "$WORK/ts-full.log"
+elif ! grep -q '^ufw allow in on tailscale0' "$TSB/full/calls.log" ||
+     ! grep -q '^ufw allow 41641/udp' "$TSB/full/calls.log"; then
+    bad "expected tailscale0 and 41641/udp rules" "$WORK/ts-full.log"
+elif grep -q '^ufw enable' "$TSB/full/calls.log"; then
+    bad "touched ufw's enabled state although it was already active" "$WORK/ts-full.log"
+elif ! grep -q 'tailscale: connected as 100.64.0.7; ufw allows tailscale0' "$WORK/ts-full.log"; then
+    bad "no success line" "$WORK/ts-full.log"
+else
+    pass "link shown, connected, then tailscale0 + 41641/udp opened"
+fi
+
+begin "--tailscale: already connected skips install and login"
+ts_stage conn Running active installed
+ts_run conn -- --no-input --tailscale >"$WORK/ts-conn.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    bad "exited $rc" "$WORK/ts-conn.log"
+elif grep -q '^tailscale up$' "$TSB/conn/calls.log" || [ -s "$TSB/conn/curl.log" ]; then
+    bad "re-ran the login or the installer on a connected box" "$WORK/ts-conn.log"
+elif ! grep -q '^ufw allow in on tailscale0' "$TSB/conn/calls.log"; then
+    bad "firewall rule was not (re)applied" "$WORK/ts-conn.log"
+else
+    pass "no install, no login, rules ensured"
+fi
+
+begin "--tailscale: an inactive ufw gets the rules but stays off (--no-input)"
+ts_stage off Running inactive installed
+ts_run off -- --no-input --tailscale >"$WORK/ts-off.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    bad "exited $rc" "$WORK/ts-off.log"
+elif grep -q '^ufw enable' "$TSB/off/calls.log"; then
+    bad "enabled a firewall nobody asked to enable" "$WORK/ts-off.log"
+elif ! grep -q '^ufw allow in on tailscale0' "$TSB/off/calls.log"; then
+    bad "rules were not stored for later" "$WORK/ts-off.log"
+else
+    pass "rules stored, ufw left off"
+fi
+
+begin "--tailscale: enabling ufw (picker: yes) opens SSH first"
+ts_stage on Running inactive installed
+printf '1\ny\ny\nn\n' | ts_run on -- --interactive >"$WORK/ts-on.log" 2>&1
+rc=$?
+ssh_line=$(grep -n '^ufw allow 2222/tcp' "$TSB/on/calls.log" | head -n1 | cut -d: -f1)
+en_line=$(grep -n '^ufw enable' "$TSB/on/calls.log" | head -n1 | cut -d: -f1)
+if [ "$rc" -ne 0 ]; then
+    bad "exited $rc" "$WORK/ts-on.log"
+elif [ -z "$ssh_line" ] || [ -z "$en_line" ] || [ "$ssh_line" -ge "$en_line" ]; then
+    bad "sshd's port was not allowed before ufw was enabled (ssh: ${ssh_line:-none}, enable: ${en_line:-none})" "$WORK/ts-on.log"
+else
+    pass "2222/tcp allowed, then ufw enabled"
+fi
+
+begin "--tailscale without usable sudo explains the manual steps"
+ts_stage nosudo NeedsLogin active
+ts_run nosudo STUB_NOSUDO=1 -- --no-input --tailscale >"$WORK/ts-nosudo.log" 2>&1
+rc=$?
+if [ "$rc" -ne 1 ]; then
+    bad "expected exit 1, got $rc" "$WORK/ts-nosudo.log"
+elif ! grep -q 'sudo ufw allow in on tailscale0' "$WORK/ts-nosudo.log"; then
+    bad "manual steps were not printed" "$WORK/ts-nosudo.log"
+elif grep -q '^ufw ' "$TSB/nosudo/calls.log" || [ -s "$TSB/nosudo/curl.log" ]; then
+    bad "changed something without sudo" "$WORK/ts-nosudo.log"
+else
+    pass "exit 1, nothing changed, commands printed"
+fi
+
+begin "--tailscale: login that never completes leaves the firewall alone"
+ts_stage slow NeedsLogin active installed
+ts_run slow AH_TAILSCALE_WAIT=4 STUB_UP_SLEEP=20 -- --no-input --tailscale >"$WORK/ts-slow.log" 2>&1
+rc=$?
+if [ "$rc" -ne 1 ]; then
+    bad "expected exit 1 after the wait, got $rc" "$WORK/ts-slow.log"
+elif ! grep -q 'TESTLINK123' "$WORK/ts-slow.log"; then
+    bad "the link was not shown before giving up" "$WORK/ts-slow.log"
+elif ! grep -q 'gave up waiting' "$WORK/ts-slow.log"; then
+    bad "no timeout message" "$WORK/ts-slow.log"
+elif grep -q '^ufw ' "$TSB/slow/calls.log"; then
+    bad "opened the firewall without a connection" "$WORK/ts-slow.log"
+else
+    pass "timed out with exit 1; firewall untouched"
+fi
+
+begin "--check --tailscale is read-only"
+ts_stage chk Running active installed
+ts_run chk -- --check --tailscale >"$WORK/ts-chk.log" 2>&1
+if grep -q '^ufw allow\|^ufw enable\|^tailscale up' "$TSB/chk/calls.log"; then
+    bad "--check changed the system" "$WORK/ts-chk.log"
+elif ! grep -q 'ufw rule for tailscale0' "$WORK/ts-chk.log"; then
+    bad "no report" "$WORK/ts-chk.log"
+else
+    pass "reports state and rule, changes nothing"
+fi
+
 # Rejections: usage errors must exit 2, not install anything.
 begin "unknown backend is rejected"
 ./"$SCRIPT" --backend not-a-backend >"$WORK/backend.log" 2>&1

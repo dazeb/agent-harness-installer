@@ -11,7 +11,8 @@
 #   amp       Amp CLI       Sourcegraph    https://ampcode.com
 #   pi        Pi            Earendil Works https://pi.dev
 #
-# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session, no sudo):
+# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session, no sudo
+# for the harnesses themselves):
 #
 #   * Every upstream installer runs under `setsid -w` with stdin from
 #     /dev/null and stdout to a log file. The child has no controlling
@@ -21,6 +22,8 @@
 #     ~/.local/bin (claude, codex, amp, pi), ~/.opencode/bin (opencode),
 #     npm's user prefix (gemini). No sudo, no apt.
 #   * PATH is exported for this process, and persisted only with --fix-path.
+#   * The ONE exception is the opt-in Tailscale step (--tailscale): installing
+#     the daemon and adding firewall rules need root, so that step uses sudo.
 #   * Idempotent: already-working harnesses are skipped unless --upgrade.
 #   * Prints the exact headless auth recipe per harness (device code, CLI
 #     token, or env var) instead of pretending a browser login will work.
@@ -34,6 +37,7 @@
 #   ./install-agent-harnesses.sh --check         verify only, install nothing
 #   ./install-agent-harnesses.sh --only claude,pi
 #   ./install-agent-harnesses.sh --skip gemini
+#   ./install-agent-harnesses.sh --tailscale     also install Tailscale, show the login link, open ufw
 #   ./install-agent-harnesses.sh --fix-path      persist PATH to profile (backed up)
 #   ./install-agent-harnesses.sh --restore       undo the edits of the last run
 #   ./install-agent-harnesses.sh --restore-list  show what --restore can undo
@@ -131,6 +135,12 @@ RESTORE=0          # 1 for --restore
 RESTORE_RUN=""     # optional run id for --restore=<run>
 RESTORE_LIST=0
 VERBOSE="${AH_VERBOSE:-}"
+TAILSCALE=0        # 1 for --tailscale (or "yes" in the picker)
+TS_STATUS=""       # ok | planned | failed | skipped ("" = not requested)
+TS_NOTE=""         # one-line detail for the summary
+TS_WAIT="${AH_TAILSCALE_WAIT:-300}"   # seconds to wait for the browser login
+TS_INSTALL_URL="https://tailscale.com/install.sh"
+TS_DIRECT_PORT=41641                  # tailscaled's default UDP port
 ONLY=""
 SKIP=""
 
@@ -433,11 +443,13 @@ installer_interp() {
 
 # run_detached LOGFILE CMD... — run with no controlling terminal.
 # This is the core of headless safety: without /dev/tty no prompt can block.
+# NEW_SESSION=0 keeps the terminal session instead: sudo's password ticket is
+# per-terminal, so a setsid'd child could not reuse the ticket we just warmed.
 run_detached() {
     local log=$1 rc; shift
     # Backgrounded + `wait` so a trapped signal runs the handler at once instead
     # of after the installer finishes; setsid makes CHILD_PID the group leader.
-    if have setsid; then
+    if [ "${NEW_SESSION:-1}" = 1 ] && have setsid; then
         setsid -w "$@" </dev/null >>"$log" 2>&1 &
     else
         "$@" </dev/null >>"$log" 2>&1 &
@@ -1173,6 +1185,308 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Tailscale (opt-in: --tailscale, or "yes" in the picker)
+# ---------------------------------------------------------------------------
+# The only step that is not user-space: the daemon and the firewall rules need
+# root, so it goes through `sudo` (never a root shell). Order matters:
+#   install -> login link shown, wait until connected -> ONLY THEN firewall.
+# Firewall support is ufw. Existing rules and defaults are never removed or
+# changed; a firewall that is off stays off unless you say yes (interactive).
+
+# True when a prompt could reach a human even if stdin is a pipe (curl | bash).
+can_prompt_tty() { ( : </dev/tty ) 2>/dev/null; }
+
+# nap SECONDS — interruptible sleep, so a trapped signal acts at once.
+nap() { sleep "$1" & wait $!; }
+
+# sudo_ready — true when `sudo` will run without asking anything more.
+sudo_ready() {
+    have sudo || { failmsg "sudo is not installed"; return 1; }
+    sudo -n true 2>/dev/null && return 0
+    if can_prompt_tty; then
+        info "sudo password needed (Tailscale install and firewall rules)"
+        sudo -v && return 0
+    fi
+    failmsg "sudo needs a password and there is no terminal to ask on"
+    return 1
+}
+
+ts_manual_steps() {
+    info "to do it by hand:"
+    info "  curl -fsSL $TS_INSTALL_URL | sh"
+    info "  sudo tailscale up                      # prints the login link"
+    info "  sudo ufw allow in on tailscale0"
+    info "  sudo ufw allow $TS_DIRECT_PORT/udp"
+}
+
+# BackendState from `tailscale status --json` (no root needed to read it):
+# Running | NeedsLogin | NeedsMachineAuth | Stopped | Starting | Unreachable.
+ts_state() {
+    local out st
+    out=$(tailscale status --json 2>/dev/null) || { printf 'Unreachable'; return 0; }
+    st=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"BackendState":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    printf '%s' "${st:-Unreachable}"
+}
+
+ts_ip() { tailscale ip -4 2>/dev/null | head -n1; }
+
+ts_install() {
+    local script log rc
+    ensure_log_dir
+    log="$LOG_DIR/tailscale-install.log"
+    script=$(mktemp "${TMPDIR:-/tmp}/tailscale-install.XXXXXX.sh") || return 1
+    CLEANUP_FILES+=("$script")
+    info "download $TS_INSTALL_URL"
+    if ! download "$TS_INSTALL_URL" "$script" || [ ! -s "$script" ]; then
+        rm -f "$script"
+        failmsg "could not download $TS_INSTALL_URL"
+        return 1
+    fi
+    info "run installer (adds Tailscale's package repo via sudo; log: $log)"
+    NEW_SESSION=0 run_detached "$log" sh "$script"
+    rc=$?
+    rm -f "$script"
+    hash -r 2>/dev/null || true
+    if [ "$rc" -ne 0 ] || ! have tailscale; then
+        failmsg "Tailscale install failed (exit $rc)"
+        show_log_tail "$log"
+        return 1
+    fi
+    ok "installed: $(tailscale version 2>/dev/null | head -n1)"
+}
+
+# The login link is the whole point of this step: print it where nobody can
+# miss it, and say it works from any device (the box itself needs no browser).
+ts_show_link() {
+    printf '\n    %sOpen this link in any browser to log this machine in to Tailscale:%s\n\n' "$C_BOLD" "$C_RESET"
+    printf '        %s%s%s\n\n' "$C_BLUE" "$1" "$C_RESET"
+    info "A phone or another computer works; this machine needs no browser."
+    info "Waiting up to ${TS_WAIT}s for you to finish (Ctrl-C to stop)."
+}
+
+# ts_login — `tailscale up` blocks until the browser step is done, so run it
+# in the background, lift the link out of its output, and poll the state.
+ts_login() {
+    local log url="" state waited=0 noted_auth=0 rc
+    ensure_log_dir
+    log="$LOG_DIR/tailscale-up.log"
+    : >"$log"
+    info "starting login: sudo tailscale up"
+    # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
+    sudo tailscale up </dev/null >>"$log" 2>&1 &
+    CHILD_PID=$!
+    while :; do
+        state=$(ts_state)
+        [ "$state" = Running ] && break
+        if [ -z "$url" ]; then
+            url=$(grep -o 'https://[^[:space:]]*' "$log" | head -n1)
+            [ -n "$url" ] && ts_show_link "$url"
+        fi
+        if [ "$state" = NeedsMachineAuth ] && [ "$noted_auth" -eq 0 ]; then
+            noted_auth=1
+            info "logged in, but an admin must approve this machine in the Tailscale admin console"
+        fi
+        kill -0 "$CHILD_PID" 2>/dev/null || break
+        if [ "$waited" -ge "$TS_WAIT" ]; then
+            break
+        fi
+        nap 2
+        waited=$((waited + 2))
+        if [ -n "$url" ] && [ $((waited % 30)) -eq 0 ]; then
+            info "still waiting for the login ($((TS_WAIT - waited))s left)"
+        fi
+    done
+    # `up` exits on its own once connected; give it a moment, then stop it.
+    if kill -0 "$CHILD_PID" 2>/dev/null; then
+        nap 2
+        kill -TERM "$CHILD_PID" 2>/dev/null
+    fi
+    wait "$CHILD_PID" 2>/dev/null
+    rc=$?
+    CHILD_PID=""
+    state=$(ts_state)
+    if [ "$state" = Running ]; then
+        return 0
+    fi
+    if [ "$waited" -ge "$TS_WAIT" ]; then
+        failmsg "gave up waiting for the login after ${TS_WAIT}s (state: $state)"
+        info "the link may still work; re-run with --tailscale to pick up where this left off"
+    else
+        failmsg "tailscale up exited $rc (state: $state)"
+        show_log_tail "$log"
+    fi
+    return 1
+}
+
+# SSH ports to keep open before ufw is switched on: every port sshd listens
+# on, plus the one this very session came in on.
+ts_ssh_ports() {
+    {
+        sudo ss -H -ltnp </dev/null 2>/dev/null |
+            awk '/"sshd/ { n = split($4, a, ":"); print a[n] }'
+        [ -n "${SSH_CONNECTION:-}" ] && awk '{ print $4 }' <<<"$SSH_CONNECTION"
+    } | grep -E '^[0-9]+$' | sort -un
+}
+
+# ts_ufw_rule ARGS... — add one ufw rule (ufw skips duplicates itself).
+ts_ufw_rule() {
+    ensure_log_dir
+    # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
+    if sudo ufw allow "$@" </dev/null >>"$LOG_DIR/ufw.log" 2>&1; then
+        ok "ufw allow $*"
+        return 0
+    fi
+    failmsg "ufw allow $* failed"
+    show_log_tail "$LOG_DIR/ufw.log"
+    return 1
+}
+
+ts_firewall() {
+    local fw port rc=0 live=1
+    if ! have ufw; then
+        skipmsg "ufw is not installed: no host firewall here, nothing to open"
+        info "Tailscale needs no inbound rule; UDP $TS_DIRECT_PORT only helps direct connections"
+        TS_NOTE="connected; no ufw to configure"
+        return 0
+    fi
+    sudo_ready || { ts_manual_steps; return 1; }
+    fw=$(sudo ufw status </dev/null 2>/dev/null | sed -n 's/^Status:[[:space:]]*//p' | head -n1)
+    info "ufw is ${fw:-in an unknown state}"
+
+    ts_ufw_rule in on tailscale0 comment 'Tailscale: tailnet traffic' || rc=1
+    ts_ufw_rule "$TS_DIRECT_PORT/udp" comment 'Tailscale: direct connections' || rc=1
+
+    if [ "$fw" = inactive ]; then
+        if [ "$INTERACTIVE" -eq 1 ] &&
+           ask_yes_no "ufw is off. Turn it on now (deny incoming, allow outgoing; SSH and Tailscale stay open)?" n; then
+            for port in $(ts_ssh_ports); do
+                ts_ufw_rule "$port/tcp" comment 'SSH (opened before enabling ufw)' || rc=1
+            done
+            # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
+            if [ "$rc" -eq 0 ] && sudo ufw --force enable </dev/null >>"$LOG_DIR/ufw.log" 2>&1; then
+                ok "ufw enabled"
+            else
+                failmsg "could not enable ufw (log: $LOG_DIR/ufw.log)"
+                rc=1
+            fi
+        else
+            live=0
+            info "ufw stays off; the rules above apply once you run:  sudo ufw enable"
+            info "(allow your SSH port first if this box is remote:  sudo ufw allow ssh)"
+        fi
+    fi
+
+    # `show added` lists configured rules even while ufw is inactive (`status` does not).
+    if [ "$rc" -eq 0 ] && sudo ufw show added </dev/null 2>/dev/null | grep -q 'tailscale0'; then
+        if [ "$live" -eq 1 ]; then
+            ok "firewall: tailnet traffic allowed on tailscale0"
+            TS_NOTE="connected as $(ts_ip); ufw allows tailscale0 + $TS_DIRECT_PORT/udp"
+        else
+            ok "firewall rules saved (ufw is off, so nothing is filtered yet)"
+            TS_NOTE="connected as $(ts_ip); ufw is off, rules saved for when you enable it"
+        fi
+        info "undo rules:  sudo ufw delete allow in on tailscale0 && sudo ufw delete allow $TS_DIRECT_PORT/udp"
+        return 0
+    fi
+    failmsg "could not confirm the tailscale0 rule in 'ufw status'"
+    return 1
+}
+
+# Read-only report for --check.
+ts_check() {
+    local state rule="unknown (needs sudo to read ufw)"
+    if ! have tailscale; then
+        failmsg "tailscale is not installed (--check: not installing)"
+        TS_STATUS=failed; TS_NOTE="not installed"
+        return 0
+    fi
+    state=$(ts_state)
+    info "tailscale: $(tailscale version 2>/dev/null | head -n1), state $state"
+    if have ufw && sudo -n true 2>/dev/null; then
+        if sudo -n ufw show added </dev/null 2>/dev/null | grep -q 'tailscale0'; then
+            rule="present"
+        else
+            rule="missing"
+        fi
+    elif ! have ufw; then
+        rule="n/a (no ufw)"
+    fi
+    info "ufw rule for tailscale0: $rule"
+    if [ "$state" = Running ] && [ "$rule" != missing ]; then
+        ok "connected as $(ts_ip)"
+        TS_STATUS=ok; TS_NOTE="connected as $(ts_ip)"
+    else
+        failmsg "tailscale is not fully set up (state $state, ufw rule $rule)"
+        TS_STATUS=failed; TS_NOTE="state $state, ufw rule $rule"
+    fi
+}
+
+setup_tailscale() {
+    local state="NotInstalled"
+    section "Tailscale"
+    if [ "$(uname -s)" != Linux ]; then
+        warn "the Tailscale step supports Linux only; skipping"
+        TS_STATUS=skipped; TS_NOTE="Linux only"
+        return 0
+    fi
+    have tailscale && state=$(ts_state)
+
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        ts_check
+        return 0
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        [ "$state" = NotInstalled ] && info "would install Tailscale: $TS_INSTALL_URL (via sudo)"
+        if [ "$state" != Running ]; then
+            info "would run: sudo tailscale up   (prints a login link, waits up to ${TS_WAIT}s)"
+        fi
+        info "once connected, would run: sudo ufw allow in on tailscale0"
+        info "                           sudo ufw allow $TS_DIRECT_PORT/udp"
+        info "(an inactive ufw is only switched on after you confirm)"
+        TS_STATUS=planned
+        return 0
+    fi
+
+    TS_STATUS=failed
+    if [ "$state" = NotInstalled ]; then
+        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
+        ts_install || { TS_NOTE="install failed"; return 0; }
+        state=$(ts_state)
+    fi
+    if [ "$state" = Unreachable ]; then
+        info "tailscaled is not answering; starting it"
+        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
+        sudo systemctl enable --now tailscaled </dev/null >/dev/null 2>&1 || true
+        nap 3
+        state=$(ts_state)
+        if [ "$state" = Unreachable ]; then
+            failmsg "tailscaled is not running (no systemd? try: sudo tailscaled &)"
+            TS_NOTE="daemon not running"
+            return 0
+        fi
+    fi
+
+    if [ "$state" = Running ]; then
+        ok "already connected as $(ts_ip)"
+    else
+        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
+        if ! ts_login; then
+            TS_NOTE="login not completed (firewall left untouched)"
+            return 0
+        fi
+        ok "connected as $(ts_ip)"
+    fi
+
+    if ts_firewall; then
+        TS_STATUS=ok
+    else
+        TS_NOTE="connected, firewall rules not applied"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 
@@ -1197,6 +1511,10 @@ print_summary() {
         creds=$(has_creds "$tool")
         printf '    %-9s %-30s %b%s\n' "$tool" "$ver" "$cell" "$creds"
     done
+
+    if [ -n "$TS_STATUS" ]; then
+        printf '    %-9s %s%s\n' "tailscale" "$TS_STATUS" "${TS_NOTE:+ — $TS_NOTE}"
+    fi
 
     local path_missing=0
     for d in "${PATH_DIRS[@]}"; do
@@ -1225,6 +1543,7 @@ main() {
             --check)      CHECK_ONLY=1 ;;
             --dry-run)    DRY_RUN=1 ;;
             --fix-path)   FIX_PATH=1 ;;
+            --tailscale)  TAILSCALE=1 ;;
             --interactive|-i) INTERACTIVE=1 ;;
             --no-input|--yes|-y) NO_INPUT=1 ;;
             --restore)    RESTORE=1 ;;
@@ -1283,7 +1602,7 @@ main() {
         exit $?
     fi
 
-    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — headless, user-space, no sudo"
+    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — headless, user-space (sudo only for --tailscale)"
     info "host:    $(uname -s) $(uname -m) — $(os_pretty)"
     info "user:    $(id -un) (uid $(id -u), shell ${SHELL:-unknown})"
     info "node:    $(node_or_missing)"
@@ -1322,6 +1641,15 @@ main() {
         choose_backend
         # The picker can change BACKEND (mise unavailable) and UPGRADE.
         refresh_path
+        if [ "$TAILSCALE" -eq 0 ] && [ "$(uname -s)" = Linux ]; then
+            section "Tailscale (optional)"
+            info "Installs Tailscale if needed, prints a login link for you to open,"
+            info "then (once connected) opens ufw for tailnet traffic. This is the only"
+            info "step that uses sudo; nothing is changed until you confirm."
+            if ask_yes_no "Set up Tailscale as well?" n; then
+                TAILSCALE=1
+            fi
+        fi
     fi
     info "backend: $BACKEND"
     if [ "$UPGRADE" -eq 1 ]; then
@@ -1402,6 +1730,12 @@ main() {
 
     hash -r 2>/dev/null || true
 
+    # After the harnesses, before the summary: the login wait can be long and the
+    # summary should be the last thing on screen.
+    if [ "$TAILSCALE" -eq 1 ]; then
+        setup_tailscale
+    fi
+
     print_summary
     print_locations
 
@@ -1439,12 +1773,20 @@ main() {
     section "Result"
     if [ "$failures" -gt 0 ]; then
         failmsg "$failures harness(es) failed — see $LOG_DIR"
+    fi
+    if [ "$TS_STATUS" = failed ]; then
+        failmsg "tailscale setup did not finish${TS_NOTE:+ ($TS_NOTE)} — see above and $LOG_DIR"
+    fi
+    if [ "$failures" -gt 0 ] || [ "$TS_STATUS" = failed ]; then
         exit 1
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
         ok "dry run complete — nothing was installed"
     else
         ok "all requested harnesses are installed and runnable"
+        if [ "$TS_STATUS" = ok ]; then
+            ok "tailscale: $TS_NOTE"
+        fi
     fi
 }
 
