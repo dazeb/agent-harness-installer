@@ -55,8 +55,9 @@ see [headless authentication](#authentication-headless).
 
 ## Built for SSH and fresh machines
 
-- **User-space installs.** No sudo or system package installation by this script. Agent files
+- **User-space installs.** No sudo or system package installation for the agents. Agent files
   live in user directories; temporary downloads and logs use the system temporary directory.
+  The one opt-in exception is [Tailscale](#tailscale-optional), which needs root.
 - **Two install methods.** Use each vendor's installer, or let mise manage versions and upgrades.
 - **Repeatable runs.** Working commands are skipped by default. Select agents with `--only` or `--skip`.
 - **Verification after installation.** The script starts each command to check that it runs,
@@ -278,6 +279,7 @@ non-zero exit code if anything failed.
   --upgrade        re-run the upstream installer even if the tool already works
   --only TOOLS     restrict to a comma/space list: claude,codex,opencode,gemini,amp,pi
   --skip TOOLS     exclude a comma/space list
+  --tailscale      also install Tailscale, show its login link, then open ufw for the tailnet (uses sudo)
   --fix-path       persist PATH in applicable login profiles (with backups)
   --restore        put back the files edited by the last run
   --restore-list   show the recorded restore points
@@ -294,9 +296,53 @@ Examples:
 ./install-agent-harnesses.sh --backend mise        # let mise own the versions
 ./install-agent-harnesses.sh -i --dry-run          # try the picker without installing
 ./install-agent-harnesses.sh --restore             # undo the last profile/mise edits
+./install-agent-harnesses.sh --tailscale           # agents + Tailscale + firewall
 ```
 
 Idempotent: tools that already answer `--version` are skipped (or upgraded with `--upgrade`).
+
+## Tailscale (optional)
+
+`--tailscale` (or "yes" to the picker's Tailscale question) adds a networking step after the
+agents. It is the only part of the script that uses `sudo`, and nothing happens unless you ask for it.
+
+1. **Install** Tailscale with its official installer (`https://tailscale.com/install.sh`) if
+   `tailscale` is missing. Skipped when it is already there.
+2. **Log in.** The script runs `sudo tailscale up` in the background, picks the login link out of its
+   output and prints it on its own line:
+
+   ```console
+       Open this link in any browser to log this machine in to Tailscale:
+
+           https://login.tailscale.com/a/xxxxxxxxxxxx
+
+       A phone or another computer works; this machine needs no browser.
+       Waiting up to 300s for you to finish (Ctrl-C to stop).
+   ```
+
+   Open it anywhere, approve the machine, and the script carries on by itself. An already-connected
+   machine skips this step. `AH_TAILSCALE_WAIT=<seconds>` changes the 300 s wait.
+3. **Firewall — only once connected.** With `ufw` present it runs
+   `ufw allow in on tailscale0` (all tailnet traffic; your tailnet ACLs decide who can reach what)
+   and `ufw allow 41641/udp` (lets peers connect directly instead of through a relay), then confirms
+   with `ufw show added`. Existing rules and defaults are never removed or changed.
+   - **ufw is active:** the rules take effect immediately; SSH and everything else stays as it was.
+   - **ufw is installed but off:** the rules are stored and ufw stays off. In the interactive picker
+     the script offers to turn it on; if you say yes it first allows every port `sshd` listens on
+     plus the port your current SSH session uses, so you do not lock yourself out.
+   - **no ufw:** nothing to configure; Tailscale needs no inbound rule.
+
+If the login is not finished in time the script exits 1 *without touching the firewall*; run it
+again with `--tailscale` and it resumes (a connected machine goes straight to the firewall step).
+Without a usable `sudo` (password needed and no terminal to type it) it changes nothing and prints
+the four manual commands instead.
+
+`--dry-run --tailscale` prints the plan, `--check --tailscale` reports the connection state and
+whether the ufw rule exists (reading ufw needs passwordless sudo; otherwise it says "unknown").
+
+**Undo.** `--restore` only covers files. To remove the firewall rules:
+`sudo ufw delete allow in on tailscale0 && sudo ufw delete allow 41641/udp`. To disconnect:
+`sudo tailscale down`; to uninstall, use your package manager (`sudo apt remove tailscale`).
 
 ## Requirements
 
@@ -313,13 +359,14 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
 - **Writable user directories:** installations, optional profile edits, and configuration backups
   need space in your home directory.
 - Not root: the script refuses to run as `root` because every installer writes into `$HOME`.
+  `--tailscale` additionally needs `sudo` (passwordless, or a terminal to type the password on).
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | requested operation succeeded; install/check verification passed, or a dry run/help/restore completed |
-| `1` | at least one harness failed, or `--check` found a missing harness |
+| `1` | at least one harness failed, `--check` found a missing harness, or `--tailscale` did not finish (no sudo, login not completed in time, firewall rules not applied) |
 | `2` | usage error (unknown flag, unknown tool name, missing curl/wget, running as root) |
 
 ## How headless installs work
@@ -334,8 +381,9 @@ interactive prompts with a consistent execution environment:
   `DEBIAN_FRONTEND=noninteractive` are exported for children;
 - the installer's `--no-modify-path` / `--prefix` style flags are used where they exist, and PATH is
   rebuilt and re-exported after each install instead of relying on a login shell;
-- **no automatic system package installation**: the script does not invoke sudo or apt. It
-  checks Pi's Node prerequisite before running its upstream installer;
+- **no automatic system package installation** for the agents: the script does not invoke sudo or
+  apt for them (only the opt-in [Tailscale](#tailscale-optional) step does). It checks Pi's Node
+  prerequisite before running its upstream installer;
 - dangling `~/.local/bin/<tool>` and `~/bin/<tool>` symlinks left by an older npm or git install are
   pruned before installing, because they make "installer succeeded" look truthful while
   `command -v` resolves to nothing.
@@ -374,6 +422,9 @@ agent request after login to verify access (normal provider usage charges may ap
 | Wrong version or unexpected binary | compare `command -v <tool>` with `mise ls -g` and the executable locations printed by the installer. Remove the duplicate through its owning installer |
 | Gemini or Pi fails its Node prerequisite | Gemini checks Node >= 20; Pi checks >= 22.19. Install a suitable Node runtime and npm, then rerun with `--only gemini` or `--only pi` |
 | New shell does not see a tool | rerun with `--fix-path` and the same backend, then open a login shell. Check `command -v <tool>` and the printed executable locations |
+| `--tailscale`: "sudo needs a password and there is no terminal" | run it from a real terminal (the password prompt uses `/dev/tty`, so `curl \| bash` is fine), or set up passwordless sudo, or use the printed manual commands |
+| `--tailscale`: gave up waiting for the login | the link may still be valid; open it, then re-run with `--tailscale` (it resumes). Raise the wait with `AH_TAILSCALE_WAIT=900` |
+| `--tailscale`: "tailscaled is not running" | no systemd (container?) — start the daemon yourself (`sudo tailscaled &`) and re-run |
 | The brew fallback fires in a container | it is the last resort for Gemini only; if Homebrew exists but its registry is unreachable, `--skip gemini` and install via npm |
 
 ## Reversibility
