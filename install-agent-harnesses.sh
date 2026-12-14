@@ -11,33 +11,32 @@
 #   amp       Amp CLI       Sourcegraph    https://ampcode.com
 #   pi        Pi            Earendil Works https://pi.dev
 #
-# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session, no sudo
-# for the harnesses themselves):
+# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session):
 #
 #   * Every upstream installer runs under `setsid -w` with stdin from
 #     /dev/null and stdout to a log file. The child has no controlling
 #     terminal, so the `[ -t 1 ]` / `/dev/tty` prompt paths inside the
 #     installers take their non-interactive branch instead of hanging.
-#   * Nothing is installed system-wide. Binaries land in $HOME only:
+#   * Tailscale and SSH lockdown require sudo. Agent binaries land in $HOME only:
 #     ~/.local/bin (claude, codex, amp, pi), ~/.opencode/bin (opencode),
-#     npm's user prefix (gemini). No sudo, no apt.
+#     npm's user prefix (gemini).
 #   * PATH is exported for this process, and persisted only with --fix-path.
-#   * The ONE exception is the opt-in Tailscale step (--tailscale): installing
-#     the daemon and adding firewall rules need root, so that step uses sudo.
 #   * Idempotent: already-working harnesses are skipped unless --upgrade.
 #   * Prints the exact headless auth recipe per harness (device code, CLI
 #     token, or env var) instead of pretending a browser login will work.
 #
 # Usage:
+#   First install requires a terminal and sudo for Tailscale-only SSH.
+#   --only and --skip select agents. --check checks agents only.
 #   ./install-agent-harnesses.sh                 interactive on a TTY, else install missing
 #   ./install-agent-harnesses.sh --interactive   force the picker (also when piped)
 #   ./install-agent-harnesses.sh --no-input      never prompt; keep the vendor default
 #   ./install-agent-harnesses.sh --backend mise  let mise own versions (non-interactive)
 #   ./install-agent-harnesses.sh --upgrade       re-run upstream installers / mise @latest
 #   ./install-agent-harnesses.sh --check         verify only, install nothing
+#   ./install-agent-harnesses.sh --check --tailscale  also verify tailnet and SSH firewall
 #   ./install-agent-harnesses.sh --only claude,pi
 #   ./install-agent-harnesses.sh --skip gemini
-#   ./install-agent-harnesses.sh --tailscale     also install Tailscale, show the login link, open ufw
 #   ./install-agent-harnesses.sh --fix-path      persist PATH to profile (backed up)
 #   ./install-agent-harnesses.sh --restore       undo the edits of the last run
 #   ./install-agent-harnesses.sh --restore-list  show what --restore can undo
@@ -45,7 +44,7 @@
 #   ./install-agent-harnesses.sh --dry-run       show the plan only
 #   ./install-agent-harnesses.sh --help
 #
-# Every file this script edits (~/.profile, ~/.zprofile, mise's config.toml) is
+# Every user configuration file this script edits (~/.profile, ~/.zprofile, mise's config.toml) is
 # copied to ~/.local/state/agent-harnesses/backups/<run>/ first and recorded in
 # manifest.tsv, so --restore puts the previous content back.
 #
@@ -130,17 +129,13 @@ FIX_PATH=0
 BACKEND="vendor"   # vendor | mise
 BACKEND_SET=0      # 1 when --backend was given explicitly
 INTERACTIVE=0      # 1 when the picker should run
+TAILSCALE=0
+TS_WAIT="${AH_TAILSCALE_WAIT:-300}"   # seconds to wait for the browser login
 NO_INPUT=0         # 1 when --no-input was given
 RESTORE=0          # 1 for --restore
 RESTORE_RUN=""     # optional run id for --restore=<run>
 RESTORE_LIST=0
 VERBOSE="${AH_VERBOSE:-}"
-TAILSCALE=0        # 1 for --tailscale (or "yes" in the picker)
-TS_STATUS=""       # ok | planned | failed | skipped ("" = not requested)
-TS_NOTE=""         # one-line detail for the summary
-TS_WAIT="${AH_TAILSCALE_WAIT:-300}"   # seconds to wait for the browser login
-TS_INSTALL_URL="https://tailscale.com/install.sh"
-TS_DIRECT_PORT=41641                  # tailscaled's default UDP port
 ONLY=""
 SKIP=""
 
@@ -443,13 +438,11 @@ installer_interp() {
 
 # run_detached LOGFILE CMD... — run with no controlling terminal.
 # This is the core of headless safety: without /dev/tty no prompt can block.
-# NEW_SESSION=0 keeps the terminal session instead: sudo's password ticket is
-# per-terminal, so a setsid'd child could not reuse the ticket we just warmed.
 run_detached() {
     local log=$1 rc; shift
     # Backgrounded + `wait` so a trapped signal runs the handler at once instead
     # of after the installer finishes; setsid makes CHILD_PID the group leader.
-    if [ "${NEW_SESSION:-1}" = 1 ] && have setsid; then
+    if have setsid; then
         setsid -w "$@" </dev/null >>"$log" 2>&1 &
     else
         "$@" </dev/null >>"$log" 2>&1 &
@@ -1024,7 +1017,13 @@ choose_backend() {
             case $choice in
                 1) BACKEND=vendor; break ;;
                 2) BACKEND=mise;   break ;;
-                q|Q) ok "nothing was changed"; exit 0 ;;
+                q|Q)
+                    if [ "$DRY_RUN" -eq 1 ]; then
+                        ok "nothing was changed"
+                    else
+                        ok "leaving server security in place"
+                    fi
+                    exit 0 ;;
                 *) printf '    please type 1, 2 or q\n' ;;
             esac
         done
@@ -1185,42 +1184,53 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Tailscale (opt-in: --tailscale, or "yes" in the picker)
+# Summary
 # ---------------------------------------------------------------------------
-# The only step that is not user-space: the daemon and the firewall rules need
-# root, so it goes through `sudo` (never a root shell). Order matters:
-#   install -> login link shown, wait until connected -> ONLY THEN firewall.
-# Firewall support is ufw. Existing rules and defaults are never removed or
-# changed; a firewall that is off stays off unless you say yes (interactive).
 
-# True when a prompt could reach a human even if stdin is a pipe (curl | bash).
-can_prompt_tty() { ( : </dev/tty ) 2>/dev/null; }
+print_summary() {
+    local tool bin ver status cell creds d
+    section "Summary"
 
-# nap SECONDS — interruptible sleep, so a trapped signal acts at once.
+    printf '    %-9s %-30s %-8s %s\n' "TOOL" "VERSION" "STATUS" "LOCAL CREDS"
+    printf '    %-9s %-30s %-8s %s\n' "----" "-------" "------" "-----------"
+    for tool in "${TOOL_ORDER[@]}"; do
+        ver=${VERSION[$tool]:-"-"}
+        [ ${#ver} -gt 29 ] && ver="${ver:0:29}..."
+        status=${STATUS[$tool]:-unknown}
+        # Pad the word BEFORE adding colour codes, otherwise printf counts the
+        # escape bytes and the columns drift.
+        case "$status" in
+            ok)      printf -v cell '%s%-8s%s' "$C_GREEN" "ok"      "$C_RESET" ;;
+            failed)  printf -v cell '%s%-8s%s' "$C_RED"   "failed"  "$C_RESET" ;;
+            planned) printf -v cell '%s%-8s%s' "$C_BLUE"  "planned" "$C_RESET" ;;
+            *)       printf -v cell '%s%-8s%s' "$C_DIM"   "skipped" "$C_RESET" ;;
+        esac
+        creds=$(has_creds "$tool")
+        printf '    %-9s %-30s %b%s\n' "$tool" "$ver" "$cell" "$creds"
+    done
+
+    local path_missing=0
+    for d in "${PATH_DIRS[@]}"; do
+        [ -d "$d" ] || continue
+        case ":$PATH:" in *":$d:"*) ;; *) path_missing=1 ;; esac
+    done
+    if [ "$path_missing" -eq 1 ]; then
+        section "PATH"
+        warn "some install dirs are not on PATH; add this to your profile:"
+        info 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.amp/bin:$PATH"'
+        info "or re-run with --fix-path to patch ~/.profile (and ~/.zprofile)"
+    fi
+
+    section "Logs"
+    info "$LOG_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 nap() { sleep "$1" & wait $!; }
 
-# sudo_ready — true when `sudo` will run without asking anything more.
-sudo_ready() {
-    have sudo || { failmsg "sudo is not installed"; return 1; }
-    sudo -n true 2>/dev/null && return 0
-    if can_prompt_tty; then
-        info "sudo password needed (Tailscale install and firewall rules)"
-        sudo -v && return 0
-    fi
-    failmsg "sudo needs a password and there is no terminal to ask on"
-    return 1
-}
-
-ts_manual_steps() {
-    info "to do it by hand:"
-    info "  curl -fsSL $TS_INSTALL_URL | sh"
-    info "  sudo tailscale up                      # prints the login link"
-    info "  sudo ufw allow in on tailscale0"
-    info "  sudo ufw allow $TS_DIRECT_PORT/udp"
-}
-
-# BackendState from `tailscale status --json` (no root needed to read it):
-# Running | NeedsLogin | NeedsMachineAuth | Stopped | Starting | Unreachable.
 ts_state() {
     local out st
     out=$(tailscale status --json 2>/dev/null) || { printf 'Unreachable'; return 0; }
@@ -1228,35 +1238,6 @@ ts_state() {
     printf '%s' "${st:-Unreachable}"
 }
 
-ts_ip() { tailscale ip -4 2>/dev/null | head -n1; }
-
-ts_install() {
-    local script log rc
-    ensure_log_dir
-    log="$LOG_DIR/tailscale-install.log"
-    script=$(mktemp "${TMPDIR:-/tmp}/tailscale-install.XXXXXX.sh") || return 1
-    CLEANUP_FILES+=("$script")
-    info "download $TS_INSTALL_URL"
-    if ! download "$TS_INSTALL_URL" "$script" || [ ! -s "$script" ]; then
-        rm -f "$script"
-        failmsg "could not download $TS_INSTALL_URL"
-        return 1
-    fi
-    info "run installer (adds Tailscale's package repo via sudo; log: $log)"
-    NEW_SESSION=0 run_detached "$log" sh "$script"
-    rc=$?
-    rm -f "$script"
-    hash -r 2>/dev/null || true
-    if [ "$rc" -ne 0 ] || ! have tailscale; then
-        failmsg "Tailscale install failed (exit $rc)"
-        show_log_tail "$log"
-        return 1
-    fi
-    ok "installed: $(tailscale version 2>/dev/null | head -n1)"
-}
-
-# The login link is the whole point of this step: print it where nobody can
-# miss it, and say it works from any device (the box itself needs no browser).
 ts_show_link() {
     printf '\n    %sOpen this link in any browser to log this machine in to Tailscale:%s\n\n' "$C_BOLD" "$C_RESET"
     printf '        %s%s%s\n\n' "$C_BLUE" "$1" "$C_RESET"
@@ -1318,232 +1299,129 @@ ts_login() {
     return 1
 }
 
-# SSH ports to keep open before ufw is switched on: every port sshd listens
-# on, plus the one this very session came in on.
-ts_ssh_ports() {
-    {
-        sudo ss -H -ltnp </dev/null 2>/dev/null |
-            awk '/"sshd/ { n = split($4, a, ":"); print a[n] }'
-        [ -n "${SSH_CONNECTION:-}" ] && awk '{ print $4 }' <<<"$SSH_CONNECTION"
-    } | grep -E '^[0-9]+$' | sort -un
+# Keep OpenSSH authentication intact. The inet hook covers IPv4 and IPv6.
+ssh_guard_active() {
+    local rules port
+    systemctl is-enabled --quiet ah-ssh.service &&
+        systemctl is-active --quiet ah-ssh.service || return 1
+    rules=$(sudo -n nft list chain inet ah_ssh input 2>/dev/null) || return 1
+    [[ $rules == *"type filter hook input "* ]] || return 1
+    for port in "$@"; do
+        [[ $rules == *"iifname != \"tailscale0\" tcp dport $port ct state != established drop"* ]] || return 1
+    done
 }
 
-# ts_ufw_rule ARGS... — add one ufw rule (ufw skips duplicates itself).
-ts_ufw_rule() {
-    ensure_log_dir
-    # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
-    if sudo ufw allow "$@" </dev/null >>"$LOG_DIR/ufw.log" 2>&1; then
-        ok "ufw allow $*"
-        return 0
-    fi
-    failmsg "ufw allow $* failed"
-    show_log_tail "$LOG_DIR/ufw.log"
-    return 1
+install_ssh_guard() {
+    local port rules
+    rules='add table inet ah_ssh; flush table inet ah_ssh; add chain inet ah_ssh input { type filter hook input priority -10; policy accept; };'
+    for port in "$@"; do
+        rules+=" add rule inet ah_ssh input iifname != \"tailscale0\" tcp dport $port ct state != established drop;"
+    done
+    sudo nft --check "$rules" || return 1
+    sudo tee /etc/systemd/system/ah-ssh.service >/dev/null <<UNIT || return 1
+[Unit]
+Description=Restrict new SSH connections to Tailscale
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target ssh.service sshd.service ssh.socket
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft '$rules'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl daemon-reload &&
+        sudo systemctl enable ah-ssh.service &&
+        sudo systemctl restart ah-ssh.service &&
+        ssh_guard_active "$@"
 }
 
-ts_firewall() {
-    local fw port rc=0 live=1
-    if ! have ufw; then
-        skipmsg "ufw is not installed: no host firewall here, nothing to open"
-        info "Tailscale needs no inbound rule; UDP $TS_DIRECT_PORT only helps direct connections"
-        TS_NOTE="connected; no ufw to configure"
-        return 0
-    fi
-    sudo_ready || { ts_manual_steps; return 1; }
-    fw=$(sudo ufw status </dev/null 2>/dev/null | sed -n 's/^Status:[[:space:]]*//p' | head -n1)
-    info "ufw is ${fw:-in an unknown state}"
-
-    ts_ufw_rule in on tailscale0 comment 'Tailscale: tailnet traffic' || rc=1
-    ts_ufw_rule "$TS_DIRECT_PORT/udp" comment 'Tailscale: direct connections' || rc=1
-
-    if [ "$fw" = inactive ]; then
-        if [ "$INTERACTIVE" -eq 1 ] &&
-           ask_yes_no "ufw is off. Turn it on now (deny incoming, allow outgoing; SSH and Tailscale stay open)?" n; then
-            for port in $(ts_ssh_ports); do
-                ts_ufw_rule "$port/tcp" comment 'SSH (opened before enabling ufw)' || rc=1
-            done
-            # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
-            if [ "$rc" -eq 0 ] && sudo ufw --force enable </dev/null >>"$LOG_DIR/ufw.log" 2>&1; then
-                ok "ufw enabled"
-            else
-                failmsg "could not enable ufw (log: $LOG_DIR/ufw.log)"
-                rc=1
-            fi
-        else
-            live=0
-            info "ufw stays off; the rules above apply once you run:  sudo ufw enable"
-            info "(allow your SSH port first if this box is remote:  sudo ufw allow ssh)"
-        fi
-    fi
-
-    # `show added` lists configured rules even while ufw is inactive (`status` does not).
-    if [ "$rc" -eq 0 ] && sudo ufw show added </dev/null 2>/dev/null | grep -q 'tailscale0'; then
-        if [ "$live" -eq 1 ]; then
-            ok "firewall: tailnet traffic allowed on tailscale0"
-            TS_NOTE="connected as $(ts_ip); ufw allows tailscale0 + $TS_DIRECT_PORT/udp"
-        else
-            ok "firewall rules saved (ufw is off, so nothing is filtered yet)"
-            TS_NOTE="connected as $(ts_ip); ufw is off, rules saved for when you enable it"
-        fi
-        info "undo rules:  sudo ufw delete allow in on tailscale0 && sudo ufw delete allow $TS_DIRECT_PORT/udp"
-        return 0
-    fi
-    failmsg "could not confirm the tailscale0 rule in 'ufw status'"
-    return 1
-}
-
-# Read-only report for --check.
-ts_check() {
-    local state rule="unknown (needs sudo to read ufw)"
-    if ! have tailscale; then
-        failmsg "tailscale is not installed (--check: not installing)"
-        TS_STATUS=failed; TS_NOTE="not installed"
-        return 0
-    fi
-    state=$(ts_state)
-    info "tailscale: $(tailscale version 2>/dev/null | head -n1), state $state"
-    if have ufw && sudo -n true 2>/dev/null; then
-        if sudo -n ufw show added </dev/null 2>/dev/null | grep -q 'tailscale0'; then
-            rule="present"
-        else
-            rule="missing"
-        fi
-    elif ! have ufw; then
-        rule="n/a (no ufw)"
-    fi
-    info "ufw rule for tailscale0: $rule"
-    if [ "$state" = Running ] && [ "$rule" != missing ]; then
-        ok "connected as $(ts_ip)"
-        TS_STATUS=ok; TS_NOTE="connected as $(ts_ip)"
-    else
-        failmsg "tailscale is not fully set up (state $state, ufw rule $rule)"
-        TS_STATUS=failed; TS_NOTE="state $state, ufw rule $rule"
-    fi
+tailnet_ready() {
+    [ "$(ts_state)" = Running ] &&
+        ip -o -4 address show dev tailscale0 | grep -Fq " inet $1/"
 }
 
 setup_tailscale() {
-    local state="NotInstalled"
-    section "Tailscale"
-    if [ "$(uname -s)" != Linux ]; then
-        warn "the Tailscale step supports Linux only; skipping"
-        TS_STATUS=skipped; TS_NOTE="Linux only"
-        return 0
-    fi
-    have tailscale && state=$(ts_state)
-
-    if [ "$CHECK_ONLY" -eq 1 ]; then
-        ts_check
-        return 0
-    fi
-
+    section "Tailscale — first package, required before agents"
+    warn "SSH lockdown: new SSH connections will require Tailscale. Keep this session open."
+    info "Connect this server and your client to your Tailscale network to continue using SSH."
     if [ "$DRY_RUN" -eq 1 ]; then
-        [ "$state" = NotInstalled ] && info "would install Tailscale: $TS_INSTALL_URL (via sudo)"
-        if [ "$state" != Running ]; then
-            info "would run: sudo tailscale up   (prints a login link, waits up to ${TS_WAIT}s)"
-        fi
-        info "once connected, would run: sudo ufw allow in on tailscale0"
-        info "                           sudo ufw allow $TS_DIRECT_PORT/udp"
-        info "(an inactive ufw is only switched on after you confirm)"
-        TS_STATUS=planned
+        info "Would install Tailscale, verify access, then restrict SSH to tailscale0 with nftables."
         return 0
     fi
 
-    TS_STATUS=failed
-    if [ "$state" = NotInstalled ]; then
-        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
-        ts_install || { TS_NOTE="install failed"; return 0; }
-        state=$(ts_state)
-    fi
-    if [ "$state" = Unreachable ]; then
-        info "tailscaled is not answering; starting it"
-        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
-        sudo systemctl enable --now tailscaled </dev/null >/dev/null 2>&1 || true
-        nap 3
-        state=$(ts_state)
-        if [ "$state" = Unreachable ]; then
-            failmsg "tailscaled is not running (no systemd? try: sudo tailscaled &)"
-            TS_NOTE="daemon not running"
-            return 0
+    local interactive=0 ip config port script session_port=""
+    local -a ports=()
+    if [ "$CHECK_ONLY" -eq 0 ] && [ "$NO_INPUT" -eq 0 ] && is_tty; then interactive=1; fi
+    if [ "$interactive" -eq 1 ]; then
+        info "Server setup uses sudo for Tailscale and the persistent SSH firewall."
+        sudo -v || return 1
+        if ! have tailscale; then
+            info "Installing Tailscale from https://tailscale.com/install.sh"
+            script="$LOG_DIR/tailscale.sh"
+            CLEANUP_FILES+=("$script")
+            download https://tailscale.com/install.sh "$script" && sudo sh "$script" || return 1
+        fi
+        sudo systemctl enable --now tailscaled || return 1
+        if [ "$(ts_state)" != Running ]; then
+            info "Open the sign-in URL below and approve this server on your tailnet."
+            ts_login || return 1
         fi
     fi
-
-    if [ "$state" = Running ]; then
-        ok "already connected as $(ts_ip)"
-    else
-        sudo_ready || { ts_manual_steps; TS_NOTE="needs sudo"; return 0; }
-        if ! ts_login; then
-            TS_NOTE="login not completed (firewall left untouched)"
-            return 0
+    if ! ip=$(tailscale ip -4 2>/dev/null) || [ -z "$ip" ] || ! tailnet_ready "$ip"; then
+        failmsg "No connected tailscale0 interface. Run interactively to install and sign in."
+        return 1
+    fi
+    if ! config=$(sudo -n sshd -T); then
+        failmsg "Cannot inspect OpenSSH. Verify sudo access and the sshd configuration."
+        return 1
+    fi
+    # Socket activation can override the port in sshd_config.
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        session_port=${SSH_CONNECTION##* }
+        [[ $session_port =~ ^[0-9]+$ ]] || return 1
+        config+=$'\n'"port $session_port"
+    fi
+    mapfile -t ports < <(printf '%s\n' "$config" | awk '
+        $1 == "port" {print $2}
+        $1 == "listenaddress" {sub(/^.*:/, "", $2); print $2}
+    ' | sort -nu)
+    [ "${#ports[@]}" -gt 0 ] || return 1
+    for port in "${ports[@]}"; do
+        [[ $port =~ ^[0-9]+$ ]] || return 1
+    done
+    info "Server Tailscale IP: $ip    OpenSSH ports: ${ports[*]}"
+    if ! ssh_guard_active "${ports[@]}"; then
+        if [ "$interactive" -ne 1 ]; then
+            failmsg "SSH lockdown requires interactive setup first. Unattended verification needs passwordless sudo."
+            return 1
         fi
-        ok "connected as $(ts_ip)"
+        if ! sudo test -x /usr/sbin/nft; then
+            have apt-get || { failmsg "Install nftables and rerun setup."; return 1; }
+            info "Installing nftables for the SSH firewall."
+            sudo apt-get install -y nftables || return 1
+        fi
+        info "From a second terminal on your tailnet, test: ssh -p ${session_port:-${ports[0]}} $(id -un)@$ip"
+        warn "After confirmation, public and LAN SSH will be blocked, including after reboot."
+        ask_yes_no "Did that login succeed, and are you ready to restrict SSH to Tailscale?" n || return 1
+        tailnet_ready "$ip" || return 1
+        install_ssh_guard "${ports[@]}" || return 1
     fi
-
-    if ts_firewall; then
-        TS_STATUS=ok
-    else
-        TS_NOTE="connected, firewall rules not applied"
-    fi
-    return 0
+    ok "New SSH connections require Tailscale. Reconnect using $ip."
 }
-
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-
-print_summary() {
-    local tool bin ver status cell creds d
-    section "Summary"
-
-    printf '    %-9s %-30s %-8s %s\n' "TOOL" "VERSION" "STATUS" "LOCAL CREDS"
-    printf '    %-9s %-30s %-8s %s\n' "----" "-------" "------" "-----------"
-    for tool in "${TOOL_ORDER[@]}"; do
-        ver=${VERSION[$tool]:-"-"}
-        [ ${#ver} -gt 29 ] && ver="${ver:0:29}..."
-        status=${STATUS[$tool]:-unknown}
-        # Pad the word BEFORE adding colour codes, otherwise printf counts the
-        # escape bytes and the columns drift.
-        case "$status" in
-            ok)      printf -v cell '%s%-8s%s' "$C_GREEN" "ok"      "$C_RESET" ;;
-            failed)  printf -v cell '%s%-8s%s' "$C_RED"   "failed"  "$C_RESET" ;;
-            planned) printf -v cell '%s%-8s%s' "$C_BLUE"  "planned" "$C_RESET" ;;
-            *)       printf -v cell '%s%-8s%s' "$C_DIM"   "skipped" "$C_RESET" ;;
-        esac
-        creds=$(has_creds "$tool")
-        printf '    %-9s %-30s %b%s\n' "$tool" "$ver" "$cell" "$creds"
-    done
-
-    if [ -n "$TS_STATUS" ]; then
-        printf '    %-9s %s%s\n' "tailscale" "$TS_STATUS" "${TS_NOTE:+ — $TS_NOTE}"
-    fi
-
-    local path_missing=0
-    for d in "${PATH_DIRS[@]}"; do
-        [ -d "$d" ] || continue
-        case ":$PATH:" in *":$d:"*) ;; *) path_missing=1 ;; esac
-    done
-    if [ "$path_missing" -eq 1 ]; then
-        section "PATH"
-        warn "some install dirs are not on PATH; add this to your profile:"
-        info 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$HOME/.amp/bin:$PATH"'
-        info "or re-run with --fix-path to patch ~/.profile (and ~/.zprofile)"
-    fi
-
-    section "Logs"
-    info "$LOG_DIR"
-}
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
+            --tailscale)  TAILSCALE=1 ;;
             --upgrade)    UPGRADE=1 ;;
             --check)      CHECK_ONLY=1 ;;
             --dry-run)    DRY_RUN=1 ;;
             --fix-path)   FIX_PATH=1 ;;
-            --tailscale)  TAILSCALE=1 ;;
             --interactive|-i) INTERACTIVE=1 ;;
             --no-input|--yes|-y) NO_INPUT=1 ;;
             --restore)    RESTORE=1 ;;
@@ -1602,7 +1480,7 @@ main() {
         exit $?
     fi
 
-    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — headless, user-space (sudo only for --tailscale)"
+    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — Tailscale first, then user-space agents"
     info "host:    $(uname -s) $(uname -m) — $(os_pretty)"
     info "user:    $(id -un) (uid $(id -u), shell ${SHELL:-unknown})"
     info "node:    $(node_or_missing)"
@@ -1613,6 +1491,11 @@ main() {
     if [ "$CHECK_ONLY" -eq 0 ] && ! have curl && ! have wget; then
         failmsg "need curl or wget"
         exit 2
+    fi
+
+    if { [ "$CHECK_ONLY" -eq 0 ] || [ "$TAILSCALE" -eq 1 ]; } && ! setup_tailscale; then
+        failmsg "Tailscale-only SSH was not verified. Keep this session open. Agent installation stopped."
+        exit 1
     fi
 
     # Headless/sane defaults for every child process.
@@ -1641,15 +1524,6 @@ main() {
         choose_backend
         # The picker can change BACKEND (mise unavailable) and UPGRADE.
         refresh_path
-        if [ "$TAILSCALE" -eq 0 ] && [ "$(uname -s)" = Linux ]; then
-            section "Tailscale (optional)"
-            info "Installs Tailscale if needed, prints a login link for you to open,"
-            info "then (once connected) opens ufw for tailnet traffic. This is the only"
-            info "step that uses sudo; nothing is changed until you confirm."
-            if ask_yes_no "Set up Tailscale as well?" n; then
-                TAILSCALE=1
-            fi
-        fi
     fi
     info "backend: $BACKEND"
     if [ "$UPGRADE" -eq 1 ]; then
@@ -1730,12 +1604,6 @@ main() {
 
     hash -r 2>/dev/null || true
 
-    # After the harnesses, before the summary: the login wait can be long and the
-    # summary should be the last thing on screen.
-    if [ "$TAILSCALE" -eq 1 ]; then
-        setup_tailscale
-    fi
-
     print_summary
     print_locations
 
@@ -1773,20 +1641,12 @@ main() {
     section "Result"
     if [ "$failures" -gt 0 ]; then
         failmsg "$failures harness(es) failed — see $LOG_DIR"
-    fi
-    if [ "$TS_STATUS" = failed ]; then
-        failmsg "tailscale setup did not finish${TS_NOTE:+ ($TS_NOTE)} — see above and $LOG_DIR"
-    fi
-    if [ "$failures" -gt 0 ] || [ "$TS_STATUS" = failed ]; then
         exit 1
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
         ok "dry run complete — nothing was installed"
     else
         ok "all requested harnesses are installed and runnable"
-        if [ "$TS_STATUS" = ok ]; then
-            ok "tailscale: $TS_NOTE"
-        fi
     fi
 }
 
