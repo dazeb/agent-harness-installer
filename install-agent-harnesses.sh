@@ -11,21 +11,23 @@
 #   amp       Amp CLI       Sourcegraph    https://ampcode.com
 #   pi        Pi            Earendil Works https://pi.dev
 #
-# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session, no sudo):
+# DESIGNED FOR A HEADLESS LINUX BOX (no browser, no desktop session):
 #
 #   * Every upstream installer runs under `setsid -w` with stdin from
 #     /dev/null and stdout to a log file. The child has no controlling
 #     terminal, so the `[ -t 1 ]` / `/dev/tty` prompt paths inside the
 #     installers take their non-interactive branch instead of hanging.
-#   * Nothing is installed system-wide. Binaries land in $HOME only:
+#   * Tailscale and SSH lockdown require sudo. Agent binaries land in $HOME only:
 #     ~/.local/bin (claude, codex, amp, pi), ~/.opencode/bin (opencode),
-#     npm's user prefix (gemini). No sudo, no apt.
+#     npm's user prefix (gemini).
 #   * PATH is exported for this process, and persisted only with --fix-path.
 #   * Idempotent: already-working harnesses are skipped unless --upgrade.
 #   * Prints the exact headless auth recipe per harness (device code, CLI
 #     token, or env var) instead of pretending a browser login will work.
 #
 # Usage:
+#   First install requires a terminal and sudo for Tailscale-only SSH.
+#   --only and --skip select agents. --check checks agents only.
 #   ./install-agent-harnesses.sh                 interactive on a TTY, else install missing
 #   ./install-agent-harnesses.sh --interactive   force the picker (also when piped)
 #   ./install-agent-harnesses.sh --no-input      never prompt; keep the vendor default
@@ -41,7 +43,7 @@
 #   ./install-agent-harnesses.sh --dry-run       show the plan only
 #   ./install-agent-harnesses.sh --help
 #
-# Every file this script edits (~/.profile, ~/.zprofile, mise's config.toml) is
+# Every user configuration file this script edits (~/.profile, ~/.zprofile, mise's config.toml) is
 # copied to ~/.local/state/agent-harnesses/backups/<run>/ first and recorded in
 # manifest.tsv, so --restore puts the previous content back.
 #
@@ -1012,7 +1014,13 @@ choose_backend() {
             case $choice in
                 1) BACKEND=vendor; break ;;
                 2) BACKEND=mise;   break ;;
-                q|Q) ok "nothing was changed"; exit 0 ;;
+                q|Q)
+                    if [ "$DRY_RUN" -eq 1 ]; then
+                        ok "nothing was changed"
+                    else
+                        ok "leaving server security in place"
+                    fi
+                    exit 0 ;;
                 *) printf '    please type 1, 2 or q\n' ;;
             esac
         done
@@ -1218,6 +1226,121 @@ print_summary() {
 # Main
 # ---------------------------------------------------------------------------
 
+# Keep OpenSSH authentication intact. The inet hook covers IPv4 and IPv6.
+ssh_guard_active() {
+    local rules port
+    systemctl is-enabled --quiet ah-ssh.service &&
+        systemctl is-active --quiet ah-ssh.service || return 1
+    rules=$(sudo -n nft list chain inet ah_ssh input 2>/dev/null) || return 1
+    [[ $rules == *"type filter hook input "* ]] || return 1
+    for port in "$@"; do
+        [[ $rules == *"iifname != \"tailscale0\" tcp dport $port ct state != established drop"* ]] || return 1
+    done
+}
+
+install_ssh_guard() {
+    local port rules
+    rules='add table inet ah_ssh; flush table inet ah_ssh; add chain inet ah_ssh input { type filter hook input priority -10; policy accept; };'
+    for port in "$@"; do
+        rules+=" add rule inet ah_ssh input iifname != \"tailscale0\" tcp dport $port ct state != established drop;"
+    done
+    sudo nft --check "$rules" || return 1
+    sudo tee /etc/systemd/system/ah-ssh.service >/dev/null <<UNIT || return 1
+[Unit]
+Description=Restrict new SSH connections to Tailscale
+DefaultDependencies=no
+After=local-fs.target nftables.service
+Before=network-pre.target ssh.service sshd.service ssh.socket
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft '$rules'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl daemon-reload &&
+        sudo systemctl enable ah-ssh.service &&
+        sudo systemctl restart ah-ssh.service &&
+        ssh_guard_active "$@"
+}
+
+tailnet_ready() {
+    tailscale status >/dev/null 2>&1 &&
+        ip -o -4 address show dev tailscale0 | grep -Fq " inet $1/"
+}
+
+setup_tailscale() {
+    section "Tailscale — first package, required before agents"
+    warn "SSH lockdown: new SSH connections will require Tailscale. Keep this session open."
+    info "Connect this server and your client to your Tailscale network to continue using SSH."
+    if [ "$DRY_RUN" -eq 1 ]; then
+        info "Would install Tailscale, verify access, then restrict SSH to tailscale0 with nftables."
+        return 0
+    fi
+
+    local interactive=0 ip config port script session_port=""
+    local -a ports=()
+    if [ "$NO_INPUT" -eq 0 ] && is_tty; then interactive=1; fi
+    if [ "$interactive" -eq 1 ]; then
+        info "Server setup uses sudo for Tailscale and the persistent SSH firewall."
+        sudo -v || return 1
+        if ! have tailscale; then
+            info "Installing Tailscale from https://tailscale.com/install.sh"
+            script="$LOG_DIR/tailscale.sh"
+            CLEANUP_FILES+=("$script")
+            download https://tailscale.com/install.sh "$script" && sudo sh "$script" || return 1
+        fi
+        sudo systemctl enable --now tailscaled || return 1
+        if ! tailscale status >/dev/null 2>&1; then
+            info "Open the sign-in URL below and approve this server on your tailnet."
+            sudo tailscale up || return 1
+        fi
+    fi
+    if ! ip=$(tailscale ip -4 2>/dev/null) || [ -z "$ip" ] || ! tailnet_ready "$ip"; then
+        failmsg "No connected tailscale0 interface. Run interactively to install and sign in."
+        return 1
+    fi
+    if ! config=$(sudo -n sshd -T); then
+        failmsg "Cannot inspect OpenSSH. Verify sudo access and the sshd configuration."
+        return 1
+    fi
+    # Socket activation can override the port in sshd_config.
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        session_port=${SSH_CONNECTION##* }
+        [[ $session_port =~ ^[0-9]+$ ]] || return 1
+        config+=$'\n'"port $session_port"
+    fi
+    mapfile -t ports < <(printf '%s\n' "$config" | awk '
+        $1 == "port" {print $2}
+        $1 == "listenaddress" {sub(/^.*:/, "", $2); print $2}
+    ' | sort -nu)
+    [ "${#ports[@]}" -gt 0 ] || return 1
+    for port in "${ports[@]}"; do
+        [[ $port =~ ^[0-9]+$ ]] || return 1
+    done
+    info "Server Tailscale IP: $ip    OpenSSH ports: ${ports[*]}"
+    if ! ssh_guard_active "${ports[@]}"; then
+        if [ "$interactive" -ne 1 ]; then
+            failmsg "SSH lockdown requires interactive setup first. Unattended verification needs passwordless sudo."
+            return 1
+        fi
+        if ! sudo test -x /usr/sbin/nft; then
+            have apt-get || { failmsg "Install nftables and rerun setup."; return 1; }
+            info "Installing nftables for the SSH firewall."
+            sudo apt-get install -y nftables || return 1
+        fi
+        info "From a second terminal on your tailnet, test: ssh -p ${session_port:-${ports[0]}} $(id -un)@$ip"
+        warn "After confirmation, public and LAN SSH will be blocked, including after reboot."
+        ask_yes_no "Did that login succeed, and are you ready to restrict SSH to Tailscale?" n || return 1
+        tailnet_ready "$ip" || return 1
+        install_ssh_guard "${ports[@]}" || return 1
+    fi
+    ok "New SSH connections require Tailscale. Reconnect using $ip."
+}
+
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1283,7 +1406,7 @@ main() {
         exit $?
     fi
 
-    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — headless, user-space, no sudo"
+    printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — Tailscale first, then user-space agents"
     info "host:    $(uname -s) $(uname -m) — $(os_pretty)"
     info "user:    $(id -un) (uid $(id -u), shell ${SHELL:-unknown})"
     info "node:    $(node_or_missing)"
@@ -1294,6 +1417,11 @@ main() {
     if [ "$CHECK_ONLY" -eq 0 ] && ! have curl && ! have wget; then
         failmsg "need curl or wget"
         exit 2
+    fi
+
+    if [ "$CHECK_ONLY" -eq 0 ] && ! setup_tailscale; then
+        failmsg "Tailscale-only SSH was not verified. Keep this session open. Agent installation stopped."
+        exit 1
     fi
 
     # Headless/sane defaults for every child process.

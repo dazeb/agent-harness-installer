@@ -279,10 +279,82 @@ else
     fi
 fi
 
+# Stand in for an enrolled server. Never run real privileged commands in CI.
+SECURITY="$WORK/security"
+mkdir -p "$SECURITY"
+cat >"$SECURITY/tailscale" <<'STUBEOF'
+#!/bin/sh
+case "$1" in
+    status) exit 0 ;;
+    ip) echo 100.64.0.1 ;;
+    *) exit 1 ;;
+esac
+STUBEOF
+cat >"$SECURITY/ip" <<'STUBEOF'
+#!/bin/sh
+echo '1: tailscale0 inet 100.64.0.1/32'
+STUBEOF
+cat >"$SECURITY/systemctl" <<'STUBEOF'
+#!/bin/sh
+test -z "$AH_UNLOCKED"
+STUBEOF
+cat >"$SECURITY/sudo" <<'STUBEOF'
+#!/bin/sh
+case "$*" in
+    '-n sshd -T') echo 'port 22' ;;
+    '-n nft list chain inet ah_ssh input')
+        echo 'type filter hook input priority filter - 10; policy accept;'
+        echo 'iifname != "tailscale0" tcp dport 22 ct state != established drop' ;;
+    *) exit 1 ;;
+esac
+STUBEOF
+chmod +x "$SECURITY"/*
+
+begin "unattended installs stop before agent downloads on an unlocked server"
+if env -i "HOME=$WORK/home" "PATH=$SECURITY:$CURLSTUB:/usr/bin:/bin" AH_UNLOCKED=1 \
+    ./"$SCRIPT" --no-input --only claude >"$WORK/unlocked.log" 2>&1 ||
+    ! grep -q 'SSH lockdown requires interactive setup' "$WORK/unlocked.log" ||
+    [ -s "$WORK/curl.log" ]; then
+    bad "missing security gate" "$WORK/unlocked.log"
+else
+    pass "stopped without installing agents"
+fi
+
+begin "Tailscale enrollment precedes confirmation and SSH lockdown"
+if (
+    # Load the same functions used by the one-line installer.
+    # shellcheck disable=SC1090
+    source <(sed '$d' "$SCRIPT")
+    is_tty() { return 0; }
+    PATH="$SECURITY:$PATH"
+    tailscale() {
+        case "$1" in
+            status) [ -f "$WORK/enrolled" ] ;;
+            ip) echo 100.64.0.1 ;;
+        esac
+    }
+    sudo() {
+        case "$*" in
+            '-v'|'systemctl enable --now tailscaled'|'test -x /usr/sbin/nft') return 0 ;;
+            'tailscale up') touch "$WORK/enrolled" ;;
+            '-n sshd -T') echo 'port 2222' ;;
+            *) return 1 ;;
+        esac
+    }
+    ssh_guard_active() { return 1; }
+    install_ssh_guard() { [ "$1" = 2222 ] && touch "$WORK/locked"; }
+    ! setup_tailscale <<<n && [ -f "$WORK/enrolled" ] && [ ! -f "$WORK/locked" ] &&
+        setup_tailscale <<<y && [ -f "$WORK/locked" ]
+) >"$WORK/enroll.log" 2>&1; then
+    pass "declining leaves SSH unchanged, confirmation protects the custom port"
+else
+    bad "enrollment or confirmation failed" "$WORK/enroll.log"
+fi
+
 begin "a stop signal kills the running installer and exits"
 SH="$WORK/sighome"
 mkdir -p "$SH"
-env -i "HOME=$SH" "TMPDIR=$WORK" "PATH=$CURLSTUB:/usr/bin:/bin" "SHELL=/bin/bash" "AH_STUB_SLEEP=47" \
+env -i "HOME=$SH" "TMPDIR=$WORK" "PATH=$SECURITY:$CURLSTUB:/usr/bin:/bin" "SHELL=/bin/bash" "AH_STUB_SLEEP=47" \
     ./"$SCRIPT" --no-input --only claude >"$WORK/sig.log" 2>&1 &
 SIGPID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -322,7 +394,7 @@ case "$1" in
 esac
 STUBEOF
 chmod +x "$MS/mise"
-env -i "HOME=$MH" "PATH=$MS:/usr/bin:/bin" "SHELL=/bin/bash" \
+env -i "HOME=$MH" "PATH=$SECURITY:$MS:/usr/bin:/bin" "SHELL=/bin/bash" \
     ./"$SCRIPT" --no-input --backend mise --only amp >"$WORK/mise-hint.log" 2>&1
 if grep -q 'minimum_release_age' "$WORK/mise-hint.log" && grep -q -- '--backend vendor --only amp' "$WORK/mise-hint.log"; then
     pass "explains the cause and both ways out"
