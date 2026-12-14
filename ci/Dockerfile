@@ -14,6 +14,7 @@ RUN apt-get update \
       ca-certificates \
       curl \
       git \
+      openssh-client \
       shellcheck \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 1000 --shell /bin/bash gate

@@ -26,10 +26,11 @@
 #     token, or env var) instead of pretending a browser login will work.
 #
 # Usage:
-#   First install requires a terminal and sudo for Tailscale-only SSH.
+#   Public TCP 443 for Caddy only. SSH requires Tailscale and keys.
+#   First install requires a terminal and sudo. Other inbound services will close.
 #   --only and --skip select agents. --check checks agents only.
 #   ./install-agent-harnesses.sh                 interactive on a TTY, else install missing
-#   ./install-agent-harnesses.sh --interactive   force the picker (also when piped)
+#   ./install-agent-harnesses.sh --interactive   select harnesses, tweaks and method
 #   ./install-agent-harnesses.sh --no-input      never prompt; keep the vendor default
 #   ./install-agent-harnesses.sh --backend mise  let mise own versions (non-interactive)
 #   ./install-agent-harnesses.sh --upgrade       re-run upstream installers / mise @latest
@@ -862,12 +863,6 @@ EOF
 # ---------------------------------------------------------------------------
 # Interactive picker (default on a TTY, or --interactive)
 # ---------------------------------------------------------------------------
-# Text only on purpose: readable over SSH, in a serial console, in CI logs, and
-# in `printf '2\n' | ./install-agent-harnesses.sh --interactive` style tests.
-# No emoji, no curses, no arrow keys — plain read -r on stdin.
-
-INTERACTIVE_INSTALLED=0   # selected harnesses that were already runnable
-
 is_tty() { [ -t 0 ] && [ -t 1 ]; }
 
 os_pretty() {
@@ -918,29 +913,90 @@ tool_path() {
     printf '%s' "$p"
 }
 
-explain_methods() {
-    cat <<'EOF'
-    [1] Regular install  (default)
-        Runs each harness's own installer once. Everything stays in $HOME:
-        ~/.local/bin (claude, codex, amp, pi), ~/.opencode/bin, npm's user
-        prefix. Upgrade later:  ./install-agent-harnesses.sh --upgrade
-        Vendor-supported and simple; each tool moves at its own pace and
-        pinning an older version means reinstalling by hand.
+# Use Bash's single-key input so the picker also works on a minimal VPS.
+choose_install() {
+    local n=${#TOOL_ORDER[@]} cursor=0 i key seq mark pointer tool count
+    local -a labels=() checked=() selected=()
+    for tool in "${TOOL_ORDER[@]}"; do
+        labels+=("${TOOL_LABEL[$tool]}")
+        if is_selected "$tool"; then checked+=(1); else checked+=(0); fi
+    done
+    labels+=("Add agent directories to PATH (backs up profiles)"
+             "Upgrade selected agents already installed"
+             "Show installer logs")
+    checked+=("$FIX_PATH" "$UPGRADE" 0)
+    [ -z "$VERBOSE" ] || checked[n+2]=1
 
-    [2] mise
-        mise owns the versions in ~/.config/mise/config.toml and downloads
-        verified artifacts (aqua = signed GitHub releases; npm for gemini/amp).
-        Upgrade everything later with one command:  mise upgrade
-        Pin or roll back one tool:                   mise use -g claude@2.1.305
-        Needs mise installed (offer below); gemini and amp also need Node.
-        Do not drive the same tool through [1] and [2] — two owners, two paths.
-EOF
+    while :; do
+        if is_tty && [ "${TERM:-dumb}" != dumb ]; then printf '\033[H\033[2J'; fi
+        printf '%s  Agent harness installer%s\n' "$C_BOLD" "$C_RESET"
+        info "Public: TCP 443 for Caddy HTTPS only. Other inbound services will close."
+        info "SSH: Tailscale + keys only. Keep your session open until tested."
+        if [ "$DRY_RUN" -eq 1 ]; then info "Preview only. No installation."; fi
+        count=0
+        for ((i=0; i<n; i++)); do count=$((count + checked[i])); done
+        printf '\n  %sHarnesses%s   %d of %d selected\n' "$C_BOLD" "$C_RESET" "$count" "$n"
+        for i in "${!labels[@]}"; do
+            if [ "$i" -eq "$n" ]; then printf '\n  %sTweaks%s\n' "$C_BOLD" "$C_RESET"; fi
+            pointer=" "
+            mark=" "
+            [ "$i" -ne "$cursor" ] || pointer="${C_BLUE}>${C_RESET}"
+            [ "${checked[i]}" -eq 0 ] || mark="${C_GREEN}x${C_RESET}"
+            printf '  %s [%s] %s\n' "$pointer" "$mark" "${labels[i]}"
+        done
+        printf '\n  %sInstall method%s   %s\n' "$C_BOLD" "$C_RESET" "$BACKEND"
+        if [ "$BACKEND_SET" -eq 0 ]; then
+            info "1 Regular install (vendor)    2 mise (update with mise upgrade)"
+        else
+            info "Method set by --backend"
+        fi
+        printf '\n  Up/Down or j/k move   Space toggle   a all   n none\n'
+        printf '  Enter continue        q quit\n'
+        if [ "$count" -eq 0 ]; then info "Select at least one harness to continue."; fi
+
+        IFS= read -rsn1 key || key=q
+        if [ "$key" = $'\033' ]; then
+            IFS= read -rsn2 -t 1 seq || continue
+            case "$seq" in '[A'|OA) key=k ;; '[B'|OB) key=j ;; *) continue ;; esac
+        fi
+        case "$key" in
+            k) cursor=$(( (cursor + ${#labels[@]} - 1) % ${#labels[@]} )) ;;
+            j) cursor=$(( (cursor + 1) % ${#labels[@]} )) ;;
+            ' ') checked[cursor]=$((1 - checked[cursor])) ;;
+            a|n)
+                for ((i=0; i<n; i++)); do
+                    if [ "$key" = a ]; then checked[i]=1; else checked[i]=0; fi
+                done ;;
+            1) [ "$BACKEND_SET" -eq 1 ] || BACKEND=vendor ;;
+            2) [ "$BACKEND_SET" -eq 1 ] || BACKEND=mise ;;
+            q|Q|$'\004') ok "nothing was changed"; exit 0 ;;
+            '') [ "$count" -eq 0 ] || break ;;
+        esac
+    done
+    for i in "${!TOOL_ORDER[@]}"; do
+        [ "${checked[i]}" -eq 0 ] || selected+=("${TOOL_ORDER[i]}")
+    done
+    ONLY=$(IFS=,; printf '%s' "${selected[*]}")
+    SKIP=""
+    FIX_PATH=${checked[n]}
+    UPGRADE=${checked[n+1]}
+    VERBOSE=""
+    [ "${checked[n+2]}" -eq 0 ] || VERBOSE=1
+    info "Selected: $ONLY"
+    [ "$FIX_PATH" -eq 0 ] || info "Selected tweak: update PATH in login profiles"
+    [ "$UPGRADE" -eq 0 ] || info "Selected tweak: upgrade installed agents"
+    [ -z "$VERBOSE" ] || info "Selected tweak: show installer logs"
+    if [ "$BACKEND_SET" -eq 1 ]; then
+        ok "method: $BACKEND (from --backend)"
+    else
+        ok "method: $BACKEND"
+    fi
 }
 
 detect_installed() {
     section "What is already installed"
     local tool path ver
-    INTERACTIVE_INSTALLED=0
+    local installed=0
     for tool in "${TOOL_ORDER[@]}"; do
         if ! is_selected "$tool"; then
             printf '    %-9s %s\n' "$tool" "(deselected)"
@@ -951,12 +1007,12 @@ detect_installed() {
             ver=$(verify_bin "${path:-${TOOL_BIN[$tool]}}" 2>/dev/null | cut -c1-28)
             [ -n "$ver" ] || ver="installed"
             printf '    %-9s %-29s %s\n' "$tool" "$ver" "${path:-path unknown}"
-            INTERACTIVE_INSTALLED=$((INTERACTIVE_INSTALLED + 1))
+            installed=$((installed + 1))
         else
             printf '    %-9s %s\n' "$tool" "not installed"
         fi
     done
-    if [ "$INTERACTIVE_INSTALLED" -eq 0 ]; then
+    if [ "$installed" -eq 0 ]; then
         info "nothing selected is installed yet"
     fi
     return 0
@@ -993,43 +1049,7 @@ bootstrap_mise() {
     return 1
 }
 
-# choose_backend — OS + installed state, method choice, upgrade question.
-choose_backend() {
-    local choice=""
-    section "Environment"
-    info "os:      $(os_pretty)"
-    info "arch:    $(uname -m), kernel $(uname -r)"
-    info "shell:   ${SHELL:-unknown}"
-    info "node:    $(node_or_missing)"
-    info "npm:     $(npm -v 2>/dev/null || printf 'missing')"
-    info "mise:    $(mise_or_missing)"
-
-    detect_installed
-
-    if [ "$BACKEND_SET" -eq 1 ]; then
-        # --backend wins over the menu: still report state, but do not ask.
-        ok "method: $BACKEND (from --backend)"
-    else
-        section "Which install method?"
-        explain_methods
-        while :; do
-            ask choice "Choose 1 (regular), 2 (mise) or q to quit:" "1"
-            case $choice in
-                1) BACKEND=vendor; break ;;
-                2) BACKEND=mise;   break ;;
-                q|Q)
-                    if [ "$DRY_RUN" -eq 1 ]; then
-                        ok "nothing was changed"
-                    else
-                        ok "leaving server security in place"
-                    fi
-                    exit 0 ;;
-                *) printf '    please type 1, 2 or q\n' ;;
-            esac
-        done
-        ok "method: $BACKEND"
-    fi
-
+prepare_backend() {
     if [ "$BACKEND" = "mise" ] && ! have mise; then
         warn "mise is not on PATH"
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -1042,12 +1062,6 @@ choose_backend() {
         else
             BACKEND=vendor
             warn "falling back to the regular installers"
-        fi
-    fi
-
-    if [ "$INTERACTIVE_INSTALLED" -gt 0 ] && [ "$UPGRADE" -eq 0 ]; then
-        if ask_yes_no "Upgrade the $INTERACTIVE_INSTALLED installed harness(es) as well?" n; then
-            UPGRADE=1
         fi
     fi
 }
@@ -1106,7 +1120,7 @@ print_locations() {
     if [ -n "$real_claude" ]; then
         info "claude runs from: $real_claude"
         info "smoke test:       $real_claude --version"
-    else
+    elif is_selected claude; then
         info "claude not resolvable yet — install it, then: command -v claude"
     fi
 }
@@ -1299,28 +1313,55 @@ ts_login() {
     return 1
 }
 
-# Keep OpenSSH authentication intact. The inet hook covers IPv4 and IPv6.
+# Keep the managed table independent of Tailscale and any existing host rules.
+# Also block new DNAT forwards, which bypass the host input hook (e.g. Docker).
+firewall_table() {
+    local port
+    cat <<'RULES'
+table inet ah_ssh {
+    chain input {
+        type filter hook input priority -10; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        meta l4proto icmp accept
+        meta l4proto ipv6-icmp accept
+        udp sport 67 udp dport 68 accept
+        udp sport 547 udp dport 546 accept
+        tcp dport 443 accept
+RULES
+    for port in "$@"; do
+        printf '        iifname "tailscale0" tcp dport %s accept\n' "$port"
+    done
+    cat <<'RULES'
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        ct status dnat ct state new drop
+    }
+}
+RULES
+}
+
 ssh_guard_active() {
-    local rules port
+    local rules expected
     systemctl is-enabled --quiet ah-ssh.service &&
         systemctl is-active --quiet ah-ssh.service || return 1
-    rules=$(sudo -n nft list chain inet ah_ssh input 2>/dev/null) || return 1
-    [[ $rules == *"type filter hook input "* ]] || return 1
-    for port in "$@"; do
-        [[ $rules == *"iifname != \"tailscale0\" tcp dport $port ct state != established drop"* ]] || return 1
-    done
+    # Compare the entire policy, including order, so an extra allow cannot pass.
+    rules=$(sudo -n nft -sy list table inet ah_ssh 2>/dev/null) || return 1
+    expected=$(firewall_table "$@") || return 1
+    [[ ${rules//[[:space:]]/} == "${expected//[[:space:]]/}" ]]
 }
 
 install_ssh_guard() {
-    local port rules
-    rules='add table inet ah_ssh; flush table inet ah_ssh; add chain inet ah_ssh input { type filter hook input priority -10; policy accept; };'
-    for port in "$@"; do
-        rules+=" add rule inet ah_ssh input iifname != \"tailscale0\" tcp dport $port ct state != established drop;"
-    done
-    sudo nft --check "$rules" || return 1
-    sudo tee /etc/systemd/system/ah-ssh.service >/dev/null <<UNIT || return 1
+    local rules
+    # Replace the old SSH-only policy in a single nftables transaction.
+    rules=$'add table inet ah_ssh\ndelete table inet ah_ssh\n'
+    rules+=$(firewall_table "$@") || return 1
+    sudo nft --check -f - <<<"$rules" || return 1
+    sudo tee /etc/ah-ssh.nft >/dev/null <<<"$rules" || return 1
+    sudo tee /etc/systemd/system/ah-ssh.service >/dev/null <<'UNIT' || return 1
 [Unit]
-Description=Restrict new SSH connections to Tailscale
+Description=Allow public HTTPS and Tailscale-only SSH
 DefaultDependencies=no
 After=local-fs.target nftables.service
 Before=network-pre.target ssh.service sshd.service ssh.socket
@@ -1329,7 +1370,7 @@ Wants=network-pre.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/sbin/nft '$rules'
+ExecStart=/usr/sbin/nft -f /etc/ah-ssh.nft
 
 [Install]
 WantedBy=multi-user.target
@@ -1340,18 +1381,139 @@ UNIT
         ssh_guard_active "$@"
 }
 
+check_https_listener() {
+    local listeners line
+    listeners=$(sudo -n ss -H -ltnp 'sport = :443') || {
+        failmsg "Cannot inspect TCP 443. Check sudo access and install iproute2."
+        return 1
+    }
+    if [ -z "$listeners" ]; then
+        info "TCP 443 is unused. Configure Caddy separately to serve your websites."
+        return 0
+    fi
+    while IFS= read -r line; do
+        if [[ $line != *'("caddy",'* ]]; then
+            failmsg "Another or unidentified service is listening on TCP 443. Reserve it for Caddy before continuing."
+            return 1
+        fi
+    done <<<"$listeners"
+    ok "Caddy is listening on TCP 443."
+}
+
 tailnet_ready() {
     [ "$(ts_state)" = Running ] &&
         ip -o -4 address show dev tailscale0 | grep -Fq " inet $1/"
 }
 
-setup_tailscale() {
-    section "Tailscale — first package, required before agents"
-    warn "SSH lockdown: new SSH connections will require Tailscale. Keep this session open."
-    info "Connect this server and your client to your Tailscale network to continue using SSH."
-    if [ "$DRY_RUN" -eq 1 ]; then
-        info "Would install Tailscale, verify access, then restrict SSH to tailscale0 with nftables."
+ssh_keys_only() {
+    local config=$1 setting
+    for setting in 'pubkeyauthentication yes' 'passwordauthentication no' \
+        'kbdinteractiveauthentication no' 'authenticationmethods publickey'; do
+        grep -Fxq "$setting" <<<"$config" || return 1
+    done
+}
+
+authorized_fingerprints() {
+    local file="$HOME/.ssh/authorized_keys"
+    [ -s "$file" ] || return 0
+    ssh-keygen -E sha256 -lf "$file" | awk '{print $2, $NF}' | sort -u
+}
+
+# A fresh, non-multiplexed SSH login writes its destination into a one-use file.
+# Keep the private key on the client. Never ask for key material in the installer.
+verify_key_login() {
+    local ip=$1 port=$2 config=$3 target before after key host proof client src dst dest fingerprint
+    target="$(id -un)@$ip"
+    have ssh-keygen || { failmsg "Install openssh-client for ssh-keygen."; return 1; }
+    info "Existing server host keys — compare the fingerprint before trusting this server:"
+    while read -r key host; do
+        [ "$key" = hostkey ] && [ -r "$host.pub" ] || continue
+        ssh-keygen -E sha256 -lf "$host.pub" || return 1
+    done <<<"$config"
+    [ -d "$HOME/.ssh" ] || mkdir -m 700 "$HOME/.ssh" || return 1
+    before=$(authorized_fingerprints) || return 1
+    info "Previously authorized client keys: ${before:-none}"
+    proof=$(mktemp "$HOME/.ssh/ah-login.XXXXXXXX") || return 1
+    CLEANUP_FILES+=("$proof")
+    info "In a second terminal ON YOUR CLIENT, run these commands. Keep private keys there."
+    info "Use an existing key or create an Ed25519 pair if missing. Choose a passphrase."
+    info '  key="$HOME/.ssh/id_ed25519"'
+    info '  mkdir -p -m 700 "$HOME/.ssh"'
+    info '  if [ -f "$key" ]; then echo "Reusing $key"; else ssh-keygen -t ed25519 -f "$key"; fi'
+    info '  ssh-keygen -E sha256 -lf "$key.pub"'
+    info "  ssh-copy-id -i \"\$key.pub\" -p $port $target"
+    info "Test a new key-only login. A local key passphrase prompt is normal."
+    info "  ssh-keygen -E sha256 -lf \"\$key.pub\" | ssh -F /dev/null -S none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -i \"\$key\" -p $port $target 'read -r bits fp rest && echo \"\$SSH_CONNECTION \$fp\" > .ssh/${proof##*/}'"
+    ask_yes_no "Have you completed the key-only test?" n || return 1
+    if ! read -r client src dst dest fingerprint <"$proof" || [ "$dst" != "$ip" ] || [ "$dest" != "$port" ]; then
+        failmsg "No fresh login to $target on port $port was verified. SSH settings unchanged."
+        return 1
+    fi
+    rm -f "$proof"
+    after=$(authorized_fingerprints) && [ -n "$after" ] || {
+        failmsg "No readable public keys in ~/.ssh/authorized_keys. SSH settings unchanged."
+        return 1
+    }
+    if ! awk -v fp="$fingerprint" '$1 == fp {found=1} END {exit !found}' <<<"$after"; then
+        failmsg "The tested public key is not in authorized_keys. SSH settings unchanged."
+        return 1
+    fi
+    while read -r key; do
+        if grep -Fxq "$key" <<<"$before"; then
+            info "Already authorized: $key"
+        else
+            ok "New public key authorized: $key"
+        fi
+    done <<<"$after"
+    ok "Verified SSH from $client (source port $src) with client fingerprint $fingerprint. No private keys were transferred by the installer."
+}
+
+disable_ssh_passwords() {
+    local file=/etc/ssh/sshd_config.d/00-ah-keys-only.conf service config
+    for service in ssh.service sshd.service; do
+        systemctl is-active --quiet "$service" && break
+    done
+    systemctl is-active --quiet "$service" || {
+        failmsg "No active OpenSSH service to reload."
+        return 1
+    }
+    # Never overwrite a pre-existing administrator file.
+    sudo sh -C -c 'cat > "$1"' sh "$file" <<'POLICY' || return 1
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+POLICY
+    if sudo sshd -t && config=$(sudo sshd -T) && ssh_keys_only "$config" &&
+       sudo systemctl reload "$service"; then
+        ok "SSH passwords and keyboard-interactive authentication disabled ($file)."
         return 0
+    fi
+    failmsg "OpenSSH validation or reload failed. Removing $file and restoring previous settings."
+    sudo rm -f "$file" && sudo sshd -t && sudo systemctl reload "$service" ||
+        failmsg "Rollback failed. Keep this session open and check $file and $service."
+    return 1
+}
+
+setup_tailscale() {
+    if [ "$CHECK_ONLY" -eq 1 ]; then
+        section "Checking Tailscale, OpenSSH and firewall policy"
+    else
+        section "Server protection plan"
+        info "1. Join this server and your computer to the same Tailscale network."
+        info "2. Check SSH ports and reserve public TCP 443 for Caddy websites."
+        info "3. Copy your public key and test a second SSH login over Tailscale."
+        info "4. After confirmation, block other inbound services and disable SSH passwords."
+        info "5. Install your selected coding agents and apply your tweaks."
+        warn "Keep this session open and have provider console access ready."
+        warn "HTTP (80), HTTP/3 (UDP 443), other services and published container ports will be blocked."
+        info "Configure Caddy and your provider firewall separately. Use https:// links."
+        info "With port 80 blocked, use TLS-ALPN on 443 or DNS for certificates."
+        if [ "$DRY_RUN" -eq 1 ]; then
+            info "Preview only. No server changes will be made."
+            return 0
+        fi
+        section "1/5  Connect to Tailscale"
     fi
 
     local interactive=0 ip config port script session_port=""
@@ -1376,6 +1538,7 @@ setup_tailscale() {
         failmsg "No connected tailscale0 interface. Run interactively to install and sign in."
         return 1
     fi
+    [ "$CHECK_ONLY" -eq 1 ] || section "2/5  Check SSH and HTTPS listeners"
     if ! config=$(sudo -n sshd -T); then
         failmsg "Cannot inspect OpenSSH. Verify sudo access and the sshd configuration."
         return 1
@@ -1393,25 +1556,48 @@ setup_tailscale() {
     [ "${#ports[@]}" -gt 0 ] || return 1
     for port in "${ports[@]}"; do
         [[ $port =~ ^[0-9]+$ ]] || return 1
+        if [ "$port" = 443 ]; then
+            failmsg "SSH is using TCP 443. Move SSH to another port and verify access before reserving 443 for Caddy."
+            return 1
+        fi
     done
+    check_https_listener || return 1
     info "Server Tailscale IP: $ip    OpenSSH ports: ${ports[*]}"
-    if ! ssh_guard_active "${ports[@]}"; then
+    local guard=0
+    ssh_guard_active "${ports[@]}" && guard=1
+    if [ "$guard" -eq 0 ] || ! ssh_keys_only "$config"; then
         if [ "$interactive" -ne 1 ]; then
             failmsg "SSH lockdown requires interactive setup first. Unattended verification needs passwordless sudo."
             return 1
         fi
-        if ! sudo test -x /usr/sbin/nft; then
+        if [ "$guard" -eq 0 ] && ! sudo test -x /usr/sbin/nft; then
             have apt-get || { failmsg "Install nftables and rerun setup."; return 1; }
             info "Installing nftables for the SSH firewall."
             sudo apt-get install -y nftables || return 1
         fi
-        info "From a second terminal on your tailnet, test: ssh -p ${session_port:-${ports[0]}} $(id -un)@$ip"
-        warn "After confirmation, public and LAN SSH will be blocked, including after reboot."
-        ask_yes_no "Did that login succeed, and are you ready to restrict SSH to Tailscale?" n || return 1
-        tailnet_ready "$ip" || return 1
-        install_ssh_guard "${ports[@]}" || return 1
+        section "3/5  Exchange public keys and test your login"
+        warn "All SSH users will need public keys. Ensure other administrators have keys too."
+        verify_key_login "$ip" "${session_port:-${ports[0]}}" "$config" || return 1
+        section "4/5  Confirm the firewall and SSH changes"
+        info "Public websites: TCP 443 only. SSH: port(s) ${ports[*]} over Tailscale only."
+        warn "Other inbound services and new container forwards will stop. SSH passwords will be disabled for every user."
+        info "Established connections stay open. The rules persist after reboot."
+        ask_yes_no "Do the fingerprints match and do you want to apply this lockdown?" n || return 1
+        tailnet_ready "$ip" && sudo -v && check_https_listener || return 1
+        if [ "$guard" -eq 0 ]; then
+            install_ssh_guard "${ports[@]}" || return 1
+        fi
+        ssh_keys_only "$config" || disable_ssh_passwords || return 1
+    elif [ "$CHECK_ONLY" -eq 0 ]; then
+        ok "3/5 and 4/5 skipped. The firewall and key-only SSH policy are already active."
     fi
-    ok "New SSH connections require Tailscale. Reconnect using $ip."
+    ok "Firewall verified. The only public service port allowed is TCP 443 for HTTPS."
+    ok "OpenSSH requires public keys. Password and keyboard-interactive logins are disabled."
+    ok "New SSH connections require Tailscale. Reconnect with ssh -p ${session_port:-${ports[0]}} $(id -un)@$ip"
+    if [ "$CHECK_ONLY" -eq 0 ]; then
+        info "Test a fresh login before closing your current terminal."
+        info "For websites, allow TCP 443 at your provider and check https://your-domain."
+    fi
 }
 
 main() {
@@ -1480,6 +1666,14 @@ main() {
         exit $?
     fi
 
+    # Collect choices before creating files, requesting sudo or changing SSH.
+    if [ "$NO_INPUT" -eq 1 ] || [ "$CHECK_ONLY" -eq 1 ]; then
+        INTERACTIVE=0
+    elif [ "$BACKEND_SET" -eq 0 ] && is_tty; then
+        INTERACTIVE=1
+    fi
+    if [ "$INTERACTIVE" -eq 1 ]; then choose_install; fi
+
     printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — Tailscale first, then user-space agents"
     info "host:    $(uname -s) $(uname -m) — $(os_pretty)"
     info "user:    $(id -un) (uid $(id -u), shell ${SHELL:-unknown})"
@@ -1494,10 +1688,11 @@ main() {
     fi
 
     if { [ "$CHECK_ONLY" -eq 0 ] || [ "$TAILSCALE" -eq 1 ]; } && ! setup_tailscale; then
-        failmsg "Tailscale-only SSH was not verified. Keep this session open. Agent installation stopped."
+        failmsg "Server protection was not verified. Keep this session open and review the error above."
         exit 1
     fi
 
+    [ "$CHECK_ONLY" -eq 1 ] || section "5/5  Selected harnesses and tweaks"
     # Headless/sane defaults for every child process.
     export CI=1
     export DEBIAN_FRONTEND=noninteractive
@@ -1510,19 +1705,9 @@ main() {
     [ "$CHECK_ONLY" -eq 1 ] || ensure_bin_dir
     refresh_path
 
-    # Interactive by default when a human is at the keyboard, unless the method
-    # was chosen with --backend, input was disabled, or this is --check.
-    if [ "$INTERACTIVE" -eq 0 ] && [ "$NO_INPUT" -eq 0 ] && [ "$BACKEND_SET" -eq 0 ] &&
-       [ "$CHECK_ONLY" -eq 0 ] && is_tty; then
-        INTERACTIVE=1
-    fi
-    if [ "$NO_INPUT" -eq 1 ]; then
-        INTERACTIVE=0
-    fi
-
     if [ "$INTERACTIVE" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ]; then
-        choose_backend
-        # The picker can change BACKEND (mise unavailable) and UPGRADE.
+        detect_installed
+        prepare_backend
         refresh_path
     fi
     info "backend: $BACKEND"
@@ -1609,16 +1794,6 @@ main() {
 
     if [ "$CHECK_ONLY" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
         print_auth_guide
-    fi
-
-    # Ask before touching a profile, and say exactly what will be backed up.
-    if [ "$INTERACTIVE" -eq 1 ] && [ "$FIX_PATH" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] &&
-       [ "$CHECK_ONLY" -eq 0 ]; then
-        if ask_yes_no "Add the install dirs to ~/.profile (backed up first, undo with --restore)?" y; then
-            FIX_PATH=1
-        else
-            info "skipped; PATH additions are not applied"
-        fi
     fi
 
     if [ "$FIX_PATH" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then

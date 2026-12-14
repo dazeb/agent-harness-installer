@@ -14,11 +14,12 @@ What is *not* part of Actions is the commit status API, and that is enough to ke
 ```
 
 `ci/gate.sh` is the shared payload: `bash -n`, `shellcheck --severity=warning`, `--help`, both
-`--dry-run --backend {vendor,mise}` plans, the interactive picker (piped `q`/`1`/`2`, plus
-`--no-input`), a `--fix-path` → `--restore` round-trip, regressions for the audit findings (a dry
+`--dry-run --backend {vendor,mise}` plans, the interactive checklist (arrow keys, toggles,
+method selection, cancellation and `--no-input`), a `--fix-path` → `--restore` round-trip, regressions for the audit findings (a dry
 run never bootstraps mise, `--check --upgrade`, `--only`/`--skip` typos, restore snapshotting
 created files, SIGTERM stopping the detached installer), Tailscale enrollment and SSH confirmation
-against stubs, unattended refusal on unlocked servers, read-only `--check --tailscale`,
+against stubs, generated key fingerprints, rejection of mismatched login details,
+OpenSSH policy rollback, TCP 443 conflicts, unexpected firewall rules, unattended refusal on unlocked servers, read-only `--check --tailscale`,
 and the usage-error rejections.
 `.github/workflows/ci.yml` and `ci/run-gate.sh` both end up running it, so the verdict is identical
 either way.

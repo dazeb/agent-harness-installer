@@ -5,8 +5,8 @@
 <h1 align="center">Agent Harness Installer</h1>
 
 <p align="center">
-  <strong>One command. Six coding agents. Ready for your VPS.</strong><br>
-  A self-contained Bash installer for headless machines, with vendor installers or mise.
+  <strong>Start with a clean VPS. Secure access before installing coding agents.</strong><br>
+  Tailscale-only SSH · Public-key login · HTTPS on TCP 443 · Six coding agents to choose from
 </p>
 
 <p align="center">
@@ -15,70 +15,280 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
+## Dark October 2026
+
+We call it **Dark October**. That month, the attacks came in such waves that they
+seemed to be everywhere. It changed how we thought about the first few minutes
+of a coding agent’s life on a fresh VPS.
+
+Imagine asking your agent to start a preview while you make coffee. It binds to
+`0.0.0.0:3000`. By the time you get back, a stranger scanning the internet could
+have seen your unfinished app before you did.
+
+That’s why this script exists. **Secure the server before the first agent runs.**
+Put SSH behind Tailscale, require a key and keep previews private until you
+choose to publish them through Caddy.
+
+<p align="center">
+  <a href="#before-you-start">Before you start</a> ·
+  <a href="#install-in-one-command">Install</a> ·
+  <a href="#verify-access">Verify access</a> ·
+  <a href="#firewall-and-recovery">Recovery</a> ·
+  <a href="#supported-agents">Agents</a> ·
+  <a href="#usage">CLI reference</a>
+</p>
+
+> [!WARNING]
+> **Use a freshly provisioned, dedicated Linux VPS.** This installer changes the firewall
+> and SSH authentication for the whole machine, including other users. It can interrupt
+> existing websites, databases, VPNs and published container ports. If the server already
+> runs workloads you depend on, provision a separate VPS for your agents.
+
+## Protection against attacks on coding agents
+
+The firewall blocks direct access to development servers, dashboards and APIs,
+even when an agent publishes a port through Docker’s usual port forwarding.
+It also blocks public SSH connections and disables SSH password login.
+
+| Traffic | After lockdown |
+|---|---|
+| Public websites | **TCP 443 only**, intended for Caddy HTTPS |
+| SSH | Existing SSH port over **Tailscale only**, with a public key |
+| Plain HTTP and HTTP/3 | TCP 80 and UDP 443 blocked |
+| Other inbound apps | Blocked on public, LAN and Tailscale interfaces |
+| Published containers | New connections through destination NAT blocked |
+| Local and outbound traffic | Loopback, established connections and outbound requests remain available |
+
+> [!IMPORTANT]
+> **The firewall does not sandbox an agent.** Malicious instructions in a repository,
+> webpage or tool response can still trick an agent into running commands, reading files
+> or sending secrets out over HTTPS. An agent with administrator access can change the firewall.
+> Anything you publish through Caddy on 443 remains reachable.
+
+Keep production data, cloud administrator credentials and unrelated SSH keys off this VPS.
+Give each agent only the tokens it needs. Keep command approvals enabled and review requests
+for elevated privileges. Use a separate VPS for projects that should never share credentials.
+The installer runs the selected tools under the same Linux account.
+
+## Before you start
+
+- **Server:** Start with a clean Linux image with systemd and OpenSSH. Use a regular
+  account with sudo for setup. Check the [requirements](#requirements) for your agents.
+- **Recovery:** Confirm you can use your VPS provider's console without SSH. Keep your
+  original SSH session open until you have tested a second login after lockdown.
+- **Client:** Connect your computer to Tailscale. Have a second terminal with a POSIX
+  shell, `ssh`, `ssh-keygen` and `ssh-copy-id`. Your tailnet policy must allow the SSH port.
+- **Websites:** Reserve TCP 443 for Caddy. You can leave it unused. Configure
+  [Caddy, DNS and your provider firewall](#caddy-websites) separately.
+
+### If your provider gives you root access
+
+On Debian or Ubuntu with sudo installed, create a regular account from the provider console
+or your initial root session. Skip this if you already have a sudo-capable user.
+
+```bash
+adduser dev
+usermod -aG sudo dev
+```
+
+Set up SSH access for `dev` using your provider's key provisioning or an existing trusted
+public key. Verify that you can log in as `dev` and run `sudo -v` before continuing.
+The installer refuses to run as root.
+
 ## Install in one command
 
-**New SSH connections will require Tailscale.** Keep your current session open and
-have provider console access available. Run this in a terminal as a **normal user with sudo**
-on a Linux server with systemd, OpenSSH, Bash 4+ and curl.
+Run this in a terminal **on the VPS** as your regular user. The command follows `main`.
+To review the script or pin a revision first, [download or clone it](#download-or-clone).
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/install-agent-harnesses.sh)"
 ```
 
-1. The installer sets up Tailscale first. Open the sign-in URL and approve the server on
-   your tailnet. Connect your computer to the same tailnet and allow SSH in its access policy.
-2. Use the printed SSH command in a second terminal. Your usual OpenSSH credentials still apply.
-   Confirm only after that login works. Declining stops setup before the firewall changes.
-3. The installer blocks new SSH connections outside `tailscale0` on IPv4 and IPv6.
-   Existing sessions stay open. Use the printed Tailscale IP for future logins.
+The [startup checklist](#interactive-walkthrough) opens before sudo or server changes.
+All six agents start selected. Press **n** to clear them, move with **↑/↓**, then press
+**Space** to select only what you need. **Enter** continues and **q** quits.
+The security steps apply to every installation, even if you choose only one agent.
 
-Choose **regular install** or **mise** in the text picker. The script detects working agents,
-installs what is missing, verifies the commands, and prints authentication instructions and log paths.
-Already installed agents stay as they are unless you choose to upgrade.
+### What happens next
 
-On a fresh VPS logged in as root, create a user first (Debian/Ubuntu example):
+1. **Join your tailnet.** The installer installs Tailscale if needed and starts its daemon.
+   Open the sign-in link on a trusted device and approve the VPS on your network.
+2. **Check the ports.** The installer shows the server's Tailscale IP and SSH ports.
+   It stops if SSH or another non-Caddy listener uses TCP 443.
+3. **Test your SSH key.** Run the printed commands **on your computer**. They reuse or
+   create an Ed25519 key pair. Compare the server fingerprint before accepting it.
+   Only the public key is copied to the VPS. The installer checks a fresh connection
+   to the Tailscale address and lists newly authorized and existing key fingerprints.
+4. **Confirm lockdown.** Check that every administrator has a working key. Confirmation
+   applies the IPv4 and IPv6 firewall and disables SSH password and keyboard-interactive
+   authentication. Declining stops the process but leaves Tailscale and any copied key in place.
+5. **Install the agents.** The installer installs and verifies your selections, applies
+   your tweaks and prints [sign-in instructions](#authentication-headless). Working tools
+   are skipped unless you select upgrades.
+
+## Verify access
+
+**Keep the first terminal open.** From a second terminal on your computer, use the exact
+SSH command printed by the installer. For example, replace the account, IP and port below
+with your own values. This forces a new connection instead of reusing an existing session.
 
 ```bash
-adduser dev
-usermod -aG sudo dev
-su - dev
+ssh -S none -o PreferredAuthentications=publickey -p 22 dev@100.64.0.10
 ```
 
-**Want just Claude and Codex?** Add options after a trailing `bash`:
+Once connected, check the firewall and OpenSSH settings on the VPS.
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/install-agent-harnesses.sh)" bash --only claude,codex --fix-path
+sudo nft list table inet ah_ssh
+sudo sshd -T | grep -E '^(pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|authenticationmethods) '
 ```
 
-The URL tracks `main`. To inspect the script before running it, use the
-[download or clone instructions](#download-or-clone). Agent authentication is a separate step;
-see [headless authentication](#authentication-headless).
+In the OpenSSH output, look for `pubkeyauthentication yes`,
+`passwordauthentication no`, `kbdinteractiveauthentication no` and `authenticationmethods publickey`.
+If the new login fails, use the original session or [provider console](#firewall-and-recovery).
+Close the original session only after the new login succeeds.
 
-<p align="center">
-  <a href="#what-it-installs">Supported agents</a> ·
-  <a href="#common-workflows">Common workflows</a> ·
-  <a href="#requirements">Requirements</a> ·
-  <a href="#usage">All options</a> ·
-  <a href="#troubleshooting">Troubleshooting</a> ·
-  <a href="#development">Development</a>
-</p>
+To check the managed policy and installed agents together, run the following from a local
+copy on the VPS. Substitute your selected agent names.
 
-## Built for SSH and fresh machines
+```bash
+./install-agent-harnesses.sh --check --tailscale --only claude,codex
+```
 
-- **Tailscale first.** Server security uses sudo. Agents and mise install in user directories.
-- **Two install methods.** Use each vendor's installer, or let mise manage versions and upgrades.
-- **Repeatable runs.** Working commands are skipped by default. Select agents with `--only` or `--skip`.
-- **Verification after installation.** The script starts each command to check that it runs,
-  then prints its version and executable location.
-- **Recoverable configuration edits.** PATH and mise configuration changes are backed up before
-  editing, with `--restore` to recover the previous files.
-- **Headless operation.** Upstream installers get closed stdin and log output; on Linux,
-  `setsid` also removes their controlling terminal. `--no-input` disables the installer's picker.
+## Interactive walkthrough
+
+Run `./install-agent-harnesses.sh -i --dry-run` to try the checklist safely.
+All six harnesses start selected by default. The three optional tweaks start off.
+
+```text
+  Agent harness installer
+    Public: TCP 443 for Caddy HTTPS only. Other inbound services will close.
+    SSH: Tailscale + keys only. Keep your session open until tested.
+
+  Harnesses   2 of 6 selected
+  > [x] Claude Code (Anthropic)
+    [x] Codex CLI (OpenAI)
+    [ ] OpenCode (Anomaly)
+    [ ] Gemini CLI (Google)
+    [ ] Amp (Sourcegraph)
+    [ ] Pi (Earendil Works)
+
+  Tweaks
+    [x] Add agent directories to PATH (backs up profiles)
+    [ ] Upgrade selected agents already installed
+    [ ] Show installer logs
+
+  Install method   vendor
+    1 Regular install (vendor)    2 mise (update with mise upgrade)
+
+  Up/Down or j/k move   Space toggle   a all   n none
+  Enter continue        q quit
+```
+
+Use **↑/↓** or **j/k** to move and **Space** to toggle a row. **a** and **n** change
+only the harnesses. Select at least one. Press **1** for vendor installers or **2** for
+mise. If mise is missing, the installer offers to install it after securing SSH.
+
+**Enter** accepts the selection. **q** or **Ctrl-D** cancels before setup.
+`--only`, `--skip`, `--upgrade`, `--fix-path` and `--verbose` set the initial choices.
+`--backend` skips the automatic picker. Pair it with `-i` to edit the other choices while
+keeping the method fixed. `--no-input` and `--check` bypass the checklist.
+
+## What it installs
+
+| Required server package | Purpose | Installation |
+|---|---|---|
+| Tailscale | Connect the server to your tailnet before installing agents | [Official Linux installer](https://tailscale.com/install.sh) |
+| nftables | Limit public traffic to HTTPS and restrict SSH to `tailscale0` | Existing package or `apt-get install -y nftables` |
+
+`--only` and `--skip` select agents. Both backends require the server setup.
+Run interactively once before using unattended commands. Without a terminal or with
+`--no-input`, the installer requires an enrolled server, an active and enabled guard, key-only OpenSSH settings,
+and non-interactive sudo access to inspect OpenSSH and nftables. It stops if verification fails.
+`--dry-run` previews setup, `--check` checks agents only, and restore commands affect user files only.
+Use `--check --tailscale` to inspect the tailnet connection, firewall and OpenSSH settings without changes.
+The existing `--tailscale` flag remains accepted on installs. Tailscale now runs first by default.
+Set `AH_TAILSCALE_WAIT` to change the 300-second login timeout.
+
+### Supported agents
+
+| Harness | Command | Vendor | Primary installer | Fallback | Binary lands in |
+|---|---|---|---|---|---|
+| Claude Code | `claude` | Anthropic | `claude.ai/install.sh` | `@anthropic-ai/claude-code` (npm) | `~/.local/bin/claude` |
+| Codex CLI | `codex` | OpenAI | `chatgpt.com/codex/install.sh` | `@openai/codex` (npm) | `~/.local/bin/codex` |
+| OpenCode | `opencode` | Anomaly | `opencode.ai/install --no-modify-path` | `opencode-ai` (npm) | `~/.opencode/bin` + symlink |
+| Gemini CLI | `gemini` | Google | npm `@google/gemini-cli` | `brew install gemini-cli` | npm global prefix |
+| Amp | `amp` | Sourcegraph | `ampcode.com/install.sh` | `@sourcegraph/amp` (npm) | `~/.amp/bin` + symlink |
+| Pi | `pi` | Earendil Works | `pi.dev/install.sh` | `@earendil-works/pi-coding-agent` (npm) | `~/.pi/agent` + symlink |
+
+With the vendor backend, native installers are preferred where available; their npm fallback is
+used when the installer fails. Gemini starts with npm and can fall back to Homebrew. Already-installed detection uses `--version`. Post-install verification tries `--version`,
+`-v`, then `--help`, with time limits on those probes. Installer success alone is not enough.
+
+Passing `--backend mise` swaps the whole table for [mise](https://mise.jdx.dev/) specs instead (see
+[Version management](#version-management-vendor-installers-or-mise)).
+
+## Caddy websites
+
+Run Caddy on the host and proxy to apps listening on loopback. Point the website DNS
+records at this server and allow inbound TCP 443 at your provider. The installer does
+not install Caddy, configure DNS or edit provider firewalls. It checks the current listener.
+The firewall filters by port, so a different program that binds 443 later can still be public.
+
+Use `https://` links directly. With TCP 80 blocked, visitors cannot use HTTP redirects
+and certificate issuance cannot use HTTP-01. Caddy can use the
+[TLS-ALPN challenge](https://caddyserver.com/docs/automatic-https#tls-alpn-challenge)
+on TCP 443 when it receives TLS traffic directly, or a configured DNS challenge.
+HTTP/3 uses UDP 443 and is blocked. HTTPS over TCP remains available.
+
+## Firewall and recovery
+
+The systemd unit `ah-ssh.service` loads `/etc/ah-ssh.nft` into the dedicated
+`inet ah_ssh` table at boot. It allows established connections, related traffic,
+loopback, ICMP for IPv4 and IPv6, and DHCP client replies. Unsolicited inbound UDP
+is otherwise blocked, so Tailscale may use relays. Existing firewall rules can
+still block traffic. Use this policy on a dedicated host. Routers and VPN gateways need different forwarding rules.
+The installer checks the full managed table on subsequent runs.
+
+The SSH rules cover the ports reported by `sshd -T` and the current SSH session. Check separate
+SSH daemons or custom socket listeners independently. Rerun after changing ports.
+Firewall managers that flush the entire ruleset can remove this protection.
+Keep Tailscale enrolled and renew expiring device keys before they expire.
+
+The installer uses standard OpenSSH over Tailscale. Use a client with a POSIX shell,
+`ssh-keygen`, `ssh-copy-id` and `ssh`. If you use another key, change the printed `key`
+assignment to its private key path. Keep the private key on your client. A client key
+passphrase and your local sudo password still work after SSH password login is disabled.
+
+The installer writes `/etc/ssh/sshd_config.d/00-ah-keys-only.conf`, checks the syntax and
+global settings with `sshd -t` and `sshd -T`, then reloads the service. It removes its new
+file if validation or reload fails. Review any custom `Match` rules separately, as they
+can override the global policy. The firewall stays in place if the OpenSSH change fails.
+
+### Recover from the provider console
+
+**`--restore` only restores recorded user files.** It leaves Tailscale, authorized keys,
+the firewall and OpenSSH policy in place.
+
+If you lose tailnet access, use the provider console to repair
+Tailscale or add a replacement public key to the account’s `~/.ssh/authorized_keys`.
+To restore the previous authentication policy, remove only the installer-created
+`00-ah-keys-only.conf`, run `sudo sshd -t`, then reload `ssh.service` or `sshd.service`.
+
+> [!CAUTION]
+> Removing the managed firewall can expose **every listening service** allowed by your
+> other firewalls. Restrict inbound access at the provider first. Use these commands from
+> the console only if you intend to remove the entire network policy.
+
+```bash
+sudo systemctl disable --now ah-ssh.service
+sudo nft delete table inet ah_ssh
+```
 
 ## Common workflows
 
-The examples below use a local copy of the script. The same options work with the one-liner
-by adding `bash` followed by the options, as shown above.
+Use a [local copy](#download-or-clone) for these examples. Complete the first interactive
+setup before using unattended installs.
 
 | Goal | Command |
 |---|---|
@@ -90,11 +300,13 @@ by adding `bash` followed by the options, as shown above.
 | Install through an existing mise setup | `./install-agent-harnesses.sh --backend mise` |
 | Persist agent directories for future login shells | `./install-agent-harnesses.sh --no-input --fix-path` |
 | Show configuration restore points | `./install-agent-harnesses.sh --restore-list` |
-| Undo the latest recorded configuration changes | `./install-agent-harnesses.sh --restore` |
+| Restore the latest recorded user files | `./install-agent-harnesses.sh --restore` |
 
 ### Unattended installs
 
-For cloud-init, Ansible, or cron, use a normal user's account and explicitly disable prompts:
+Use `--no-input` only on a server that has already completed interactive setup.
+The account needs non-interactive sudo access for the verification commands. Avoid granting
+an agent account unrestricted passwordless sudo just to automate updates.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/install-agent-harnesses.sh | bash -s -- --no-input --only claude,codex --fix-path
@@ -102,7 +314,7 @@ curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/
 
 `bash -c "$(curl …)"` keeps terminal input available for the picker. The pipe form uses stdin to
 read the script and does not open the picker automatically. Avoid `--interactive` with the pipe
-form; use the first one-liner or a downloaded copy when you want to answer questions.
+form; use the interactive one-liner or a downloaded copy when you want to answer questions.
 
 For automation that must distinguish a download failure from a successful run, download first
 and execute only if curl succeeds:
@@ -113,7 +325,7 @@ curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/
 
 ### Download or clone
 
-No GitHub account or SSH key is needed:
+The HTTPS clone needs no GitHub credentials:
 
 ```bash
 git clone https://github.com/dazeb/agent-harness-installer.git
@@ -134,54 +346,6 @@ bash install-agent-harnesses.sh
 To use a reviewed revision, replace `main` in the download URL with a full commit SHA. This pins
 **the installer script**; vendor installers still fetch their own releases. Use mise's version
 management when you need to pin the agents themselves.
-
-## What it installs
-
-| Required server package | Purpose | Installation |
-|---|---|---|
-| Tailscale | Connect the server to your tailnet before installing agents | [Official Linux installer](https://tailscale.com/install.sh) |
-| nftables | Restrict new SSH connections to `tailscale0` | Existing package or `apt-get install -y nftables` |
-
-`--only` and `--skip` select agents. Both backends require the server setup.
-Run interactively once before using unattended commands. Without a terminal or with
-`--no-input`, the installer requires an enrolled server, an active and enabled guard,
-and non-interactive sudo access to inspect OpenSSH and nftables. It stops if verification fails.
-`--dry-run` previews setup, `--check` checks agents only, and restore commands affect user files only.
-Use `--check --tailscale` to verify both the tailnet connection and SSH guard without changes.
-The existing `--tailscale` flag remains accepted on installs. Tailscale now runs first by default.
-Set `AH_TAILSCALE_WAIT` to change the 300-second login timeout.
-
-The systemd unit `ah-ssh.service` loads a dedicated `inet ah_ssh` table at boot.
-It covers the ports reported by `sshd -T` and the current SSH session. Check separate
-SSH daemons or custom socket listeners independently. Rerun after changing ports.
-Firewall managers that flush the entire ruleset can remove this protection.
-Keep Tailscale enrolled and renew expiring device keys before they expire.
-
-**Console recovery** — If you lose tailnet access, use the provider console to repair
-Tailscale. To remove this restriction and allow any SSH access permitted by other firewall rules,
-run the following from the console.
-
-```bash
-sudo systemctl disable --now ah-ssh.service
-sudo nft delete table inet ah_ssh
-```
-
-
-| Harness | Command | Vendor | Primary installer | Fallback | Binary lands in |
-|---|---|---|---|---|---|
-| Claude Code | `claude` | Anthropic | `claude.ai/install.sh` | `@anthropic-ai/claude-code` (npm) | `~/.local/bin/claude` |
-| Codex CLI | `codex` | OpenAI | `chatgpt.com/codex/install.sh` | `@openai/codex` (npm) | `~/.local/bin/codex` |
-| OpenCode | `opencode` | Anomaly | `opencode.ai/install --no-modify-path` | `opencode-ai` (npm) | `~/.opencode/bin` + symlink |
-| Gemini CLI | `gemini` | Google | npm `@google/gemini-cli` | `brew install gemini-cli` | npm global prefix |
-| Amp | `amp` | Sourcegraph | `ampcode.com/install.sh` | `@sourcegraph/amp` (npm) | `~/.amp/bin` + symlink |
-| Pi | `pi` | Earendil Works | `pi.dev/install.sh` | `@earendil-works/pi-coding-agent` (npm) | `~/.pi/agent` + symlink |
-
-With the vendor backend, native installers are preferred where available; their npm fallback is
-used when the installer fails. Gemini starts with npm and can fall back to Homebrew. Already-installed detection uses `--version`. Post-install verification tries `--version`,
-`-v`, then `--help`, with time limits on those probes. Installer success alone is not enough.
-
-Passing `--backend mise` swaps the whole table for [mise](https://mise.jdx.dev/) specs instead (see
-[Version management](#version-management-vendor-installers-or-mise)).
 
 ## Version management: vendor installers or mise
 
@@ -218,7 +382,7 @@ Why you might prefer it:
   give you "latest". `mise upgrade` then updates everything together, `mise ls -g` is the inventory.
 - **Verified artifacts** — mise can use aqua release verification where supported by the selected
   registry entry; the exact checks depend on that backend.
-- **No sudo, no npm global prefix** — the same reason this script exists.
+- **User-level installs** keep agent versions in your account. Server protection still requires sudo.
 
 What it costs:
 
@@ -242,85 +406,24 @@ zsh login profile when zsh is detected (`${ZDOTDIR:-$HOME}/.zprofile`). With `--
 it also adds a guarded `mise activate bash` / `mise activate zsh` block. Open a new login shell
 afterward; the installer runs in a child shell and cannot change your current shell's PATH.
 
-## Interactive walkthrough
-
-```console
-$ ./install-agent-harnesses.sh
-agent harness installer — Tailscale first, then user-space agents
-    host:    Linux x86_64 — Ubuntu 26.04.1 LTS
-    user:    dazeb (uid 1000, shell /usr/bin/zsh)
-    node:    22.20.0
-    npm:     10.9.4
-    log dir: /tmp/agent-harnesses-20261021-031500
-
-==> Environment
-    os:      Ubuntu 26.04.1 LTS
-    arch:    x86_64, kernel 7.0.0-38-generic
-    shell:   /usr/bin/zsh
-    node:    22.20.0
-    npm:     10.9.4
-    mise:    2026.10.0
-
-==> What is already installed
-    claude    2.1.305 (Claude Code)           /home/dazeb/.local/bin/claude
-    codex     codex-cli 0.163.0               /home/dazeb/.local/bin/codex
-    opencode  not installed
-    gemini    not installed
-    amp       not installed
-    pi        not installed
-
-==> Which install method?
-    [1] Regular install  (default)
-        ...explanation...
-    [2] mise
-        ...explanation...
-    Choose 1 (regular), 2 (mise) or q to quit: [1] 2
-    [ok]   method: mise
-    Upgrade the 2 installed harness(es) as well? [n] n
-    backend: mise
-```
-
-Notes on the flow:
-
-- Answers are plain text: `1`, `2`, `q`, `y`, `n`. Enter accepts the `[bracketed]` default, and `q`
-  exits the agent picker while keeping server security in place. `Ctrl-D` behaves like the default.
-- Choosing `2` when `mise` is missing offers to install it (`curl https://mise.run | sh`, user-space,
-  one file: `~/.local/bin/mise`); declining falls back to `[1]` rather than failing later.
-- If anything is already installed, one extra question asks whether to upgrade it — otherwise the
-  run is idempotent and only fills the gaps.
-- After the install: a summary table, the **Executable locations** section (with
-  `claude runs from: /home/dazeb/.local/share/mise/installs/claude/2.1.305/bin/claude` and the exact
-  smoke test), the headless-auth guide, and the method's upgrade command.
-- `--interactive` forces the picker even when stdin is a pipe (that is how the CI gate tests it);
-  `--no-input` never prompts.
-
-Or without cloning:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/install-agent-harnesses.sh \
-  | bash -s -- --check
-```
-
-Every run ends with a summary table, a headless-authentication checklist, the log directory, and a
-non-zero exit code if anything failed.
-
 ## Usage
 
 ```
 ./install-agent-harnesses.sh [options]
 
   --check          report status only; never install   (exit 1 if something is missing)
-  --dry-run        print what would be installed; change nothing
+  --check --tailscale  also verify Tailscale, the firewall and OpenSSH settings
+  --dry-run        preview setup without installing packages or changing SSH
   --backend NAME   vendor (default, each vendor's own installer) or mise
-  --interactive    force the method picker, even when stdin is not a TTY
+  --interactive    show the harness and tweaks checklist
   --no-input       never prompt; keep the vendor default (alias: --yes)
   --upgrade        re-run the upstream installer even if the tool already works
   --only TOOLS     restrict to a comma/space list: claude,codex,opencode,gemini,amp,pi
   --skip TOOLS     exclude a comma/space list
   --fix-path       persist PATH in applicable login profiles (with backups)
-  --restore        put back the files edited by the last run
+  --restore        restore recorded user files only
   --restore-list   show the recorded restore points
-  --verbose        stream installer output instead of only logging it
+  --verbose        show installer logs
   -h, --help       this help
 ```
 
@@ -340,7 +443,7 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
 ## Requirements
 
 - **Linux server** with systemd, OpenSSH, sudo, Bash 4+ and standard utilities including
-  `timeout` and `ip` (iproute2). Install nftables first on distributions without apt. Use kernel-mode Tailscale
+  `ssh-keygen`, `timeout`, `ss` and `ip` (iproute2). Install nftables first on distributions without apt. Use kernel-mode Tailscale
   with the `tailscale0` interface and a Tailscale IPv4 address.
 - **Downloads:** curl or wget for local-script runs; the one-liner specifically requires curl.
 - **Node/npm:** the vendor path checks Node >= 20 for Gemini and Node >= 22.19 for Pi. npm
@@ -358,7 +461,7 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
 | Code | Meaning |
 |---|---|
 | `0` | requested operation succeeded; install/check verification passed, or a dry run/help/restore completed |
-| `1` | at least one harness failed, or `--check` found a missing harness |
+| `1` | server protection could not be verified, setup stopped, or a requested agent failed verification |
 | `2` | usage error (unknown flag, unknown tool name, missing curl/wget, running as root) |
 
 ## How headless installs work
@@ -398,8 +501,8 @@ commands; the short version:
 | Amp | `export AMP_API_KEY=…` | **no device-code flow.** The value must be an access token from `ampcode.com/settings/security`; `amp login` is a browser-callback flow and cannot complete headless. Check with `amp account list` (there is no `whoami`) |
 | Pi | `pi` interactive login, or provider env vars | subscriptions (`~/.pi/agent/auth.json`) need a browser/device step; API keys via env are the headless route |
 
-Keep secrets in a `600` file sourced from your profile (e.g. `~/.config/agent-env.sh`), not inline in
-shell history. `--check` and the summary look for credential content or a matching environment variable; `{}`
+Avoid pasting secrets into shell history. Scope credentials to the session that needs them.
+A file with mode `600` is still readable by agents running as its owner. `--check` and the summary look for credential content or a matching environment variable; `{}`
 counts as absent. This is a local heuristic, **not a request to the provider**: it cannot prove
 that a token is valid, a subscription is active, or the selected model is available. Run a small
 agent request after login to verify access (normal provider usage charges may apply).
@@ -417,7 +520,7 @@ agent request after login to verify access (normal provider usage charges may ap
 
 ## Reversibility
 
-Configuration edits are backed up first. Before the script appends a PATH block to `~/.profile` / `~/.zprofile`,
+User configuration edits are backed up first. For network and SSH changes, see [firewall recovery](#firewall-and-recovery). Before the script appends a PATH block to `~/.profile` / `~/.zprofile`,
 lets `mise use -g` rewrite `~/.config/mise/config.toml`, or deletes a dangling symlink, it records
 what was there:
 
@@ -454,7 +557,7 @@ mise ls -g
 ```
 
 For npm installs, use `npm uninstall -g <package>` with the package from the
-[supported-agent table](#what-it-installs). For mise installs, remove the tool from the global configuration
+[supported-agent table](#supported-agents). For mise installs, remove the tool from the global configuration
 and use `mise uninstall <tool>` for the versions you no longer need.
 For native installs, follow the owning tool's uninstall instructions and use the printed
 executable location to identify its files.

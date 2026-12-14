@@ -117,6 +117,36 @@ else
     pass "explained both methods, exited without a plan"
 fi
 
+begin "checklist selects two agents and all three tweaks"
+if ! printf 'n\n \033[B jjjjj j j \n' | "${CLEAN[@]}" ./"$SCRIPT" -i --dry-run >"$WORK/list.log" 2>&1 ||
+    ! grep -q 'Select at least one harness' "$WORK/list.log" ||
+    ! grep -q 'Selected: claude,codex$' "$WORK/list.log" ||
+    [ "$(grep -c 'Selected tweak:' "$WORK/list.log")" -ne 3 ] ||
+    [ "$(grep -c 'would run install_' "$WORK/list.log")" -ne 2 ]; then
+    bad "checklist choices did not reach the plan" "$WORK/list.log"
+else
+    pass "empty selection blocked, arrow and space choices applied"
+fi
+
+begin "Codex-only plan omits Claude installation advice"
+if printf 'n\033[B \n' | "${CLEAN[@]}" ./"$SCRIPT" -i --dry-run >"$WORK/codex-only.log" 2>&1 &&
+    grep -q 'would run install_codex' "$WORK/codex-only.log" &&
+    ! grep -q 'claude not resolvable' "$WORK/codex-only.log"; then
+    pass "installation advice matches the selection"
+else
+    bad "unexpected Codex-only plan" "$WORK/codex-only.log"
+fi
+
+begin "closing the checklist cancels before server setup"
+if ! "${CLEAN[@]}" ./"$SCRIPT" -i --only codex,pi --skip pi </dev/null >"$WORK/close.log" 2>&1 ||
+    ! grep -q '1 of 6 selected' "$WORK/close.log" ||
+    ! grep -q 'nothing was changed' "$WORK/close.log" ||
+    grep -q 'SSH lockdown:' "$WORK/close.log"; then
+    bad "unexpected selection or setup after EOF" "$WORK/close.log"
+else
+    pass "flags seed the checklist and EOF cancels"
+fi
+
 begin "--interactive: choice 1 = vendor plan"
 if ! printf '1\n' | "${CLEAN[@]}" ./"$SCRIPT" --interactive --dry-run >"$WORK/pick-vendor.log" 2>&1; then
     bad "vendor choice exited non-zero" "$WORK/pick-vendor.log"
@@ -162,7 +192,7 @@ fi
 begin "--no-input never prompts"
 if ! printf '1\n' | "${CLEAN[@]}" ./"$SCRIPT" --no-input --dry-run >"$WORK/noinput.log" 2>&1; then
     bad "--no-input exited non-zero" "$WORK/noinput.log"
-elif grep -q 'Choose 1' "$WORK/noinput.log"; then
+elif grep -q 'Space toggle' "$WORK/noinput.log"; then
     bad "--no-input still prompted" "$WORK/noinput.log"
 elif ! grep -q 'backend: vendor' "$WORK/noinput.log"; then
     bad "--no-input did not keep the vendor default" "$WORK/noinput.log"
@@ -174,8 +204,8 @@ begin "--interactive + --backend: the flag wins over the menu"
 if ! printf '1\n' | "${CLEAN[@]}" ./"$SCRIPT" --interactive --backend mise --dry-run \
         >"$WORK/pick-flag.log" 2>&1; then
     bad "exited non-zero" "$WORK/pick-flag.log"
-elif grep -q 'Choose 1' "$WORK/pick-flag.log"; then
-    bad "menu was shown even though --backend was given" "$WORK/pick-flag.log"
+elif grep -q '1 Regular install' "$WORK/pick-flag.log"; then
+    bad "method switch was offered despite --backend" "$WORK/pick-flag.log"
 elif ! grep -q 'method: mise (from --backend)' "$WORK/pick-flag.log"; then
     bad "--backend mise was not honored" "$WORK/pick-flag.log"
 elif ! grep -q 'would run: mise use -g claude@latest' "$WORK/pick-flag.log"; then
@@ -301,10 +331,33 @@ STUBEOF
 cat >"$SECURITY/sudo" <<'STUBEOF'
 #!/bin/sh
 case "$*" in
-    '-n sshd -T') echo 'port 22' ;;
-    '-n nft list chain inet ah_ssh input')
-        echo 'type filter hook input priority filter - 10; policy accept;'
-        echo 'iifname != "tailscale0" tcp dport 22 ct state != established drop' ;;
+    '-n sshd -T') echo 'port 22
+pubkeyauthentication yes
+passwordauthentication no
+kbdinteractiveauthentication no
+authenticationmethods publickey' ;;
+    '-n ss -H -ltnp sport = :443') echo "LISTEN 0 4096 *:443 *:* users:((\"${AH_LISTENER:-caddy}\",pid=42,fd=3))" ;;
+    '-n nft -sy list table inet ah_ssh')
+        cat <<'RULES'
+table inet ah_ssh {
+    chain input {
+        type filter hook input priority -10; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        meta l4proto icmp accept
+        meta l4proto ipv6-icmp accept
+        udp sport 67 udp dport 68 accept
+        udp sport 547 udp dport 546 accept
+        tcp dport 443 accept
+        iifname "tailscale0" tcp dport 22 accept
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        ct status dnat ct state new drop
+    }
+}
+RULES
+        [ -z "$AH_EXTRA_PORT" ] || echo 'tcp dport 8080 accept' ;;
     *) exit 1 ;;
 esac
 STUBEOF
@@ -318,6 +371,19 @@ if env -i "HOME=$WORK/home" "PATH=$SECURITY:$CURLSTUB:/usr/bin:/bin" AH_UNLOCKED
     bad "missing security gate" "$WORK/unlocked.log"
 else
     pass "stopped without installing agents"
+fi
+
+begin "a non-Caddy listener on 443 or an extra firewall allow prevents a green check"
+for scenario in AH_LISTENER=sshd AH_EXTRA_PORT=8080; do
+    if env -i "HOME=$WORK/home" "PATH=$SECURITY:/usr/bin:/bin" "$scenario" \
+        ./"$SCRIPT" --check --tailscale --skip claude,codex,opencode,gemini,amp,pi \
+        >"$WORK/policy-check.log" 2>&1 || ! grep -q 'was not verified' "$WORK/policy-check.log"; then
+        bad "unsafe policy accepted for $scenario" "$WORK/policy-check.log"
+        break
+    fi
+done
+if [ "$scenario" = AH_EXTRA_PORT=8080 ] && grep -q 'was not verified' "$WORK/policy-check.log"; then
+    pass "port conflict and policy drift rejected"
 fi
 
 begin "Tailscale enrollment precedes confirmation and SSH lockdown"
@@ -336,20 +402,73 @@ if (
     }
     sudo() {
         case "$*" in
-            '-v'|'systemctl enable --now tailscaled'|'test -x /usr/sbin/nft') return 0 ;;
+            '-v'|'-n ss -H -ltnp sport = :443'|'systemctl enable --now tailscaled'|'test -x /usr/sbin/nft') return 0 ;;
             'tailscale up') touch "$WORK/enrolled" ;;
             '-n sshd -T') echo 'port 2222' ;;
             *) return 1 ;;
         esac
     }
+    verify_key_login() { [ "$2" = 2222 ]; }
+    disable_ssh_passwords() { [ -f "$WORK/locked" ] && touch "$WORK/key-only"; }
     ssh_guard_active() { return 1; }
     install_ssh_guard() { [ "$1" = 2222 ] && touch "$WORK/locked"; }
     ! setup_tailscale <<<n && [ -f "$WORK/enrolled" ] && [ ! -f "$WORK/locked" ] &&
-        setup_tailscale <<<y && [ -f "$WORK/locked" ]
+        setup_tailscale <<<y && [ -f "$WORK/key-only" ]
 ) >"$WORK/enroll.log" 2>&1; then
     pass "declining leaves SSH unchanged, confirmation protects the custom port"
 else
     bad "enrollment or confirmation failed" "$WORK/enroll.log"
+fi
+
+begin "key-only login requires the correct destination and authorized fingerprint"
+if (
+    # shellcheck disable=SC1090
+    source <(sed '$d' "$SCRIPT")
+    export HOME="$WORK/keyhome"
+    mkdir -p "$HOME/.ssh" || exit 1
+    ssh-keygen -q -t ed25519 -N '' -f "$WORK/client" || exit 1
+    fp=$(ssh-keygen -lf "$WORK/client.pub" | awk '{print $2}')
+    # Simulate the remote command at the point where the user confirms it.
+    ask_yes_no() {
+        cat "$WORK/client.pub" >"$HOME/.ssh/authorized_keys"
+        echo "100.64.0.2 45678 $test_ip 22 $test_fp" >"${CLEANUP_FILES[-1]}"
+    }
+    test_ip=192.0.2.1
+    test_fp=$fp
+    ! verify_key_login 100.64.0.1 22 "" || exit 1
+    test_ip=100.64.0.1
+    test_fp=SHA256:wrong
+    ! verify_key_login 100.64.0.1 22 "" || exit 1
+    rm "$HOME/.ssh/authorized_keys"
+    test_fp=$fp
+    verify_key_login 100.64.0.1 22 "" && verify_key_login 100.64.0.1 22 ""
+) >"$WORK/keys.log" 2>&1 && grep -q "New public key authorized: SHA256:" "$WORK/keys.log" &&
+    grep -q "Already authorized: SHA256:" "$WORK/keys.log"; then
+    pass "rejected a wrong address and key, reported both new and existing keys"
+else
+    bad "public-key verification failed" "$WORK/keys.log"
+fi
+
+begin "invalid OpenSSH policy is removed before service reload"
+if (
+    # shellcheck disable=SC1090
+    source <(sed '$d' "$SCRIPT")
+    systemctl() { return 0; }
+    sudo() {
+        case "$1 $2" in
+            'sh -C') cat >"$WORK/policy" ;;
+            'sshd -t') return 0 ;;
+            'sshd -T') echo 'passwordauthentication yes' ;;
+            'rm -f') rm "$WORK/policy" ;;
+            'systemctl reload') [ ! -f "$WORK/policy" ] && touch "$WORK/restored" ;;
+            *) return 1 ;;
+        esac
+    }
+    ! disable_ssh_passwords && [ -f "$WORK/restored" ]
+) >"$WORK/rollback.log" 2>&1; then
+    pass "ineffective policy rolled back"
+else
+    bad "OpenSSH rollback failed" "$WORK/rollback.log"
 fi
 
 begin "--check --tailscale verifies the active SSH guard"
