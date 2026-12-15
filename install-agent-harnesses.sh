@@ -28,6 +28,7 @@
 # Usage:
 #   Public TCP 443 for Caddy only. SSH requires Tailscale and keys.
 #   First install requires a terminal and sudo. Other inbound services will close.
+#   Interactive root installs offer to create a regular user before setup.
 #   --only and --skip select agents. --check checks agents only.
 #   ./install-agent-harnesses.sh                 interactive on a TTY, else install missing
 #   ./install-agent-harnesses.sh --interactive   select harnesses, tweaks and method
@@ -157,7 +158,10 @@ MANIFEST="$STATE_DIR/manifest.tsv"
 # Output helpers
 # ---------------------------------------------------------------------------
 
-if [ -t 1 ] && [ "${NO_COLOR:-}" = "" ]; then
+PICKER_SCREEN=0
+C_REVERSE=""
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] && [ "${NO_COLOR:-}" = "" ]; then
+    C_REVERSE=$'\033[7m'
     C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
     C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_BLUE=$'\033[36m'
 else
@@ -165,7 +169,13 @@ else
     C_GREEN=""; C_YELLOW=""; C_RED=""; C_BLUE=""
 fi
 
-section() { printf '\n%s==> %s%s\n' "$C_BOLD$C_BLUE" "$*" "$C_RESET"; }
+section() {
+    if [[ $1 =~ ^([1-5]/5)[[:space:]]+(.+)$ ]] && [ -n "$C_REVERSE" ]; then
+        printf '\n  %s %s %s  %s%s%s\n' "$C_BLUE$C_REVERSE" "${BASH_REMATCH[1]}" "$C_RESET" "$C_BOLD" "${BASH_REMATCH[2]}" "$C_RESET"
+    else
+        printf '\n%s==> %s%s\n' "$C_BOLD$C_BLUE" "$*" "$C_RESET"
+    fi
+}
 info()    { printf '    %s\n' "$*"; }
 ok()      { printf '    %s[ok]%s   %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 skipmsg() { printf '    %s[skip]%s %s\n' "$C_DIM" "$C_RESET" "$*"; }
@@ -214,7 +224,15 @@ ensure_log_dir() {
 # Signals: installers run in their own session (setsid), so the terminal's
 # Ctrl-C never reaches them. Forward the stop to the child's process group,
 # remove temp scripts, and exit like a normal interrupted command.
+close_picker() {
+    if [ "$PICKER_SCREEN" -eq 1 ]; then
+        printf '\033[?25h\033[?1049l'
+        PICKER_SCREEN=0
+    fi
+}
+
 cleanup_files() {
+    close_picker
     local f
     for f in "${CLEANUP_FILES[@]}"; do rm -f "$f"; done
     CLEANUP_FILES=()
@@ -222,6 +240,7 @@ cleanup_files() {
 
 on_signal() {  # on_signal SIGNAL-NUMBER
     trap '' INT TERM
+    close_picker
     printf '\n' >&2
     warn "interrupted — stopping the running installer"
     if [ -n "$CHILD_PID" ]; then
@@ -878,8 +897,8 @@ os_pretty() {
 # printf -v would write to this function's own local instead of the target.
 ask() {
     local __var=$1 q=$2 def=${3:-} _v=""
-    printf '    %s' "$q"
-    [ -n "$def" ] && printf ' [%s]' "$def"
+    printf '    %s%s%s' "$C_BOLD" "$q" "$C_RESET"
+    [ -n "$def" ] && printf ' %s[%s]%s' "$C_BLUE" "$def" "$C_RESET"
     printf ' '
     IFS= read -r _v || { printf '\n'; _v=""; }
     # Piped answers are not echoed by the shell; show what was chosen so the
@@ -913,46 +932,157 @@ tool_path() {
     printf '%s' "$p"
 }
 
+# Keep the warning on screen before the checklist opens its alternate screen.
+show_lockdown_notice() {
+    local answer
+    printf '\n  %s SERVER LOCKDOWN %s  %sUse a clean, dedicated VPS%s\n' \
+        "$C_YELLOW$C_REVERSE" "$C_RESET" "$C_BOLD" "$C_RESET"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        info "PREVIEW ONLY. No firewall or SSH settings will change."
+    elif [ "$NO_INPUT" -eq 1 ] || ! is_tty; then
+        info "Unattended mode requires these protections to be in place already."
+    else
+        info "This installer changes access for EVERY user before installing agents."
+    fi
+    printf '\n  %sWhy lock down this server?%s\n' "$C_BOLD" "$C_RESET"
+    info "An agent can start a preview or API without a login. Internet scanners"
+    info "can find it if the port is public. The firewall blocks direct access."
+    info "It cannot stop an agent from reading your files or sending data out."
+    printf '\n  %sAfter lockdown, including after reboot%s\n' "$C_BOLD" "$C_RESET"
+    info "PUBLIC    Only TCP 443 for HTTPS. Configure Caddy separately."
+    info "SSH       Existing port via Tailscale with an SSH key only."
+    info "BLOCKED   Public SSH, SSH passwords, HTTP and other inbound services,"
+    info "          including published container ports."
+    printf '\n  %sAvoid losing SSH access%s\n' "$C_RED$C_BOLD" "$C_RESET"
+    info "Keep this SSH session open and have your provider console ready."
+    info "Connect your computer and the VPS to the same Tailscale network."
+    info "You will test a second key-only login before confirming any lockdown."
+    printf '\n'
+    if [ "$NO_INPUT" -eq 0 ] && is_tty; then
+        printf '  %sEnter%s to continue    %sq%s to quit  ' \
+            "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+        while :; do
+            IFS= read -rsn1 answer || answer=q
+            case "$answer" in
+                '') break ;;
+                q|Q|$'\004') printf '\n'; ok "nothing was changed"; exit 0 ;;
+            esac
+        done
+        printf '\n'
+    fi
+}
+
+# Render the current checklist in one frame. The selection arrays and cursor
+# belong to choose_install, so a redraw never changes the user's choices.
+draw_picker() {
+    local i mark pointer style title vendor row left right
+    local mode="INSTALL" on="[x]" off="[ ]" arrow=">" line="-" move="Up/Down"
+    local width=64 rows=24 cols=80 rule start=0 end=${#labels[@]} visible
+    local -a compact=("Update login PATH" "Upgrade agents" "Show install logs")
+    if [ "$PICKER_SCREEN" -eq 1 ]; then
+        read -r rows cols < <(stty size 2>/dev/null) || { rows=24; cols=80; }
+        ((rows > 0)) || rows=24
+        if ((cols > 0 && cols < 69)); then width=$((cols - 4)); fi
+        if ((width < 26)); then width=26; fi
+        if [[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} =~ [Uu][Tt][Ff]-?8 ]]; then
+            on="◉"; off="○"; arrow="❯"; line="─"; move="↑↓"
+        fi
+    fi
+    printf -v rule '%*s' "$width" ''
+    rule=${rule// /$line}
+    [ "$DRY_RUN" -eq 0 ] || mode="PREVIEW"
+    printf '  %s%s Agent Harness %s  %s%s%s\n' "$C_BLUE" "$C_REVERSE" "$C_RESET" "$C_BOLD" "$mode" "$C_RESET"
+    if ((width >= 56 && rows >= 22)); then
+        printf '  %s%s%s\n' "$C_DIM" "$rule" "$C_RESET"
+        printf '  %sPublic%s     HTTPS on TCP 443 only    %sCaddy%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %sPrivate%s    SSH over Tailscale       %sKeys only%s\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+        printf '  %sOther inbound services will be blocked.%s\n\n' "$C_YELLOW" "$C_RESET"
+    else
+        printf '  HTTPS 443 only\n  SSH via Tailscale + keys\n'
+    fi
+    printf '  %sHarnesses%s   %s%d of %d selected%s\n' "$C_BOLD" "$C_RESET" "$C_BLUE" "$count" "$n" "$C_RESET"
+    # Scroll the choices on short terminals, keeping navigation in view.
+    if ((rows < 20)); then
+        visible=$((rows - 11))
+        ((visible > 0)) || visible=1
+        start=$((cursor - visible + 1))
+        ((start >= 0)) || start=0
+        if ((start + visible < end)); then end=$((start + visible)); fi
+    fi
+    for ((i=start; i<end; i++)); do
+        if ((i == n || (i == start && i > n))); then printf '  %sTweaks%s\n' "$C_BOLD" "$C_RESET"; fi
+        title=${labels[i]}
+        vendor=""
+        if ((i < n)); then
+            vendor=${title#* (}
+            vendor=${vendor%)}
+            title=${title%% (*}
+        elif ((width < 44)); then
+            title=${compact[i-n]}
+        fi
+        pointer=" "; style=""; mark=$off
+        if ((checked[i])); then mark=$on; style=$C_GREEN; fi
+        if ((i == cursor)); then
+            pointer=$arrow
+            style=$C_REVERSE$C_BOLD
+        fi
+        if ((width >= 48 && i < n)); then
+            printf -v row '%-*s %16s' "$((width - 25))" "$title" "$vendor"
+        else
+            printf -v row '%-*.*s' "$((width - 8))" "$((width - 8))" "$title"
+        fi
+        printf '  %s %s %s %s %s\n' "$style" "$pointer" "$mark" "$row" "$C_RESET"
+    done
+    left=" "; right=" "
+    if [ "$BACKEND" = vendor ]; then left="*"; else right="*"; fi
+    if ((BACKEND_SET)); then
+        printf '  Method  %s%s%s (--backend)\n' "$C_BLUE" "$BACKEND" "$C_RESET"
+    elif ((width >= 56 && rows >= 20)); then
+        printf '  %sMethod%s   [%s] 1 Regular install    [%s] 2 mise\n' "$C_BOLD" "$C_RESET" "$left" "$right"
+        printf '  %sVendor installers or managed versions with mise upgrade%s\n' "$C_DIM" "$C_RESET"
+    else
+        printf '  [%s] 1 vendor  [%s] 2 mise\n' "$left" "$right"
+    fi
+    if ((count == 0)); then
+        printf '  %sSelect at least one harness%s\n' "$C_YELLOW" "$C_RESET"
+    elif ((rows >= 22)); then
+        printf '  %s%s%s\n' "$C_DIM" "$rule" "$C_RESET"
+    fi
+    if ((width >= 52)); then
+        printf '  %s or j/k move    Space toggle    a all    n none\n' "$move"
+        printf '  %sEnter%s continue   %sq%s quit\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET"
+    else
+        printf '  j/k move   Space toggle\n  a all      n none\n  Enter next   q quit\n'
+    fi
+}
+
 # Use Bash's single-key input so the picker also works on a minimal VPS.
 choose_install() {
-    local n=${#TOOL_ORDER[@]} cursor=0 i key seq mark pointer tool count
+    local n=${#TOOL_ORDER[@]} cursor=0 i key seq tool count frame
     local -a labels=() checked=() selected=()
     for tool in "${TOOL_ORDER[@]}"; do
         labels+=("${TOOL_LABEL[$tool]}")
         if is_selected "$tool"; then checked+=(1); else checked+=(0); fi
     done
-    labels+=("Add agent directories to PATH (backs up profiles)"
-             "Upgrade selected agents already installed"
-             "Show installer logs")
+    labels+=("Update login PATH (back up profiles)"
+             "Upgrade installed agents"
+             "Show install logs")
     checked+=("$FIX_PATH" "$UPGRADE" 0)
     [ -z "$VERBOSE" ] || checked[n+2]=1
 
+    if is_tty && [ "${TERM:-dumb}" != dumb ]; then
+        PICKER_SCREEN=1
+        printf '\033[?1049h\033[?25l'
+    fi
     while :; do
-        if is_tty && [ "${TERM:-dumb}" != dumb ]; then printf '\033[H\033[2J'; fi
-        printf '%s  Agent harness installer%s\n' "$C_BOLD" "$C_RESET"
-        info "Public: TCP 443 for Caddy HTTPS only. Other inbound services will close."
-        info "SSH: Tailscale + keys only. Keep your session open until tested."
-        if [ "$DRY_RUN" -eq 1 ]; then info "Preview only. No installation."; fi
         count=0
         for ((i=0; i<n; i++)); do count=$((count + checked[i])); done
-        printf '\n  %sHarnesses%s   %d of %d selected\n' "$C_BOLD" "$C_RESET" "$count" "$n"
-        for i in "${!labels[@]}"; do
-            if [ "$i" -eq "$n" ]; then printf '\n  %sTweaks%s\n' "$C_BOLD" "$C_RESET"; fi
-            pointer=" "
-            mark=" "
-            [ "$i" -ne "$cursor" ] || pointer="${C_BLUE}>${C_RESET}"
-            [ "${checked[i]}" -eq 0 ] || mark="${C_GREEN}x${C_RESET}"
-            printf '  %s [%s] %s\n' "$pointer" "$mark" "${labels[i]}"
-        done
-        printf '\n  %sInstall method%s   %s\n' "$C_BOLD" "$C_RESET" "$BACKEND"
-        if [ "$BACKEND_SET" -eq 0 ]; then
-            info "1 Regular install (vendor)    2 mise (update with mise upgrade)"
+        if [ "$PICKER_SCREEN" -eq 1 ]; then
+            frame=$(draw_picker)
+            printf '\033[H%s\033[J' "${frame//$'\n'/$'\033[K\n'}"
         else
-            info "Method set by --backend"
+            draw_picker
         fi
-        printf '\n  Up/Down or j/k move   Space toggle   a all   n none\n'
-        printf '  Enter continue        q quit\n'
-        if [ "$count" -eq 0 ]; then info "Select at least one harness to continue."; fi
 
         IFS= read -rsn1 key || key=q
         if [ "$key" = $'\033' ]; then
@@ -969,10 +1099,11 @@ choose_install() {
                 done ;;
             1) [ "$BACKEND_SET" -eq 1 ] || BACKEND=vendor ;;
             2) [ "$BACKEND_SET" -eq 1 ] || BACKEND=mise ;;
-            q|Q|$'\004') ok "nothing was changed"; exit 0 ;;
+            q|Q|$'\004') close_picker; ok "nothing was changed"; exit 0 ;;
             '') [ "$count" -eq 0 ] || break ;;
         esac
     done
+    close_picker
     for i in "${!TOOL_ORDER[@]}"; do
         [ "${checked[i]}" -eq 0 ] || selected+=("${TOOL_ORDER[i]}")
     done
@@ -1255,7 +1386,7 @@ ts_state() {
 ts_show_link() {
     printf '\n    %sOpen this link in any browser to log this machine in to Tailscale:%s\n\n' "$C_BOLD" "$C_RESET"
     printf '        %s%s%s\n\n' "$C_BLUE" "$1" "$C_RESET"
-    info "A phone or another computer works; this machine needs no browser."
+    info "Choose your own tailnet and approve this server. Keep this link private."
     info "Waiting up to ${TS_WAIT}s for you to finish (Ctrl-C to stop)."
 }
 
@@ -1264,8 +1395,8 @@ ts_show_link() {
 ts_login() {
     local log url="" state waited=0 noted_auth=0 rc
     ensure_log_dir
-    log="$LOG_DIR/tailscale-up.log"
-    : >"$log"
+    log=$(mktemp "$LOG_DIR/tailscale-up.XXXXXX") || return 1
+    CLEANUP_FILES+=("$log")
     info "starting login: sudo tailscale up"
     # shellcheck disable=SC2024  # the log file is ours on purpose, not root's
     sudo tailscale up </dev/null >>"$log" 2>&1 &
@@ -1274,7 +1405,12 @@ ts_login() {
         state=$(ts_state)
         [ "$state" = Running ] && break
         if [ -z "$url" ]; then
-            url=$(grep -o 'https://[^[:space:]]*' "$log" | head -n1)
+            # Warnings may contain documentation URLs before the sign-in prompt.
+            url=$(awk '
+                /To authenticate, visit:/ {login=1}
+                $1 ~ /^https:\/\/login[.]tailscale[.]com\/a\// ||
+                    (login && $1 ~ /^https:\/\//) {print $1; exit}
+            ' "$log")
             [ -n "$url" ] && ts_show_link "$url"
         fi
         if [ "$state" = NeedsMachineAuth ] && [ "$noted_auth" -eq 0 ]; then
@@ -1301,6 +1437,7 @@ ts_login() {
     CHILD_PID=""
     state=$(ts_state)
     if [ "$state" = Running ]; then
+        rm -f "$log"
         return 0
     fi
     if [ "$waited" -ge "$TS_WAIT" ]; then
@@ -1419,6 +1556,24 @@ authorized_fingerprints() {
     ssh-keygen -E sha256 -lf "$file" | awk '{print $2, $NF}' | sort -u
 }
 
+# A new user on a key-only VPS cannot bootstrap with ssh-copy-id.
+authorize_first_key() {
+    local type data _comment fingerprint file="$HOME/.ssh/authorized_keys"
+    info "Password login is already off. On your client, run: cat \"\$key.pub\""
+    info "Paste one PUBLIC key below. Never paste a private key. Blank cancels."
+    printf '    Public key (input hidden): '
+    IFS=' ' read -rs type data _comment || return 1
+    printf '\n'
+    if [[ ! $type =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$ ]] ||
+       ! fingerprint=$(ssh-keygen -E sha256 -lf - <<<"$type $data" 2>/dev/null); then
+        failmsg "No valid SSH public key supplied. SSH settings unchanged."
+        return 1
+    fi
+    info "Client key: $fingerprint"
+    ask_yes_no "Does this match your client fingerprint? Authorize this key?" n || return 1
+    (umask 077; printf '%s %s\n' "$type" "$data" >>"$file") || return 1
+}
+
 # A fresh, non-multiplexed SSH login writes its destination into a one-use file.
 # Keep the private key on the client. Never ask for key material in the installer.
 verify_key_login() {
@@ -1441,7 +1596,11 @@ verify_key_login() {
     info '  mkdir -p -m 700 "$HOME/.ssh"'
     info '  if [ -f "$key" ]; then echo "Reusing $key"; else ssh-keygen -t ed25519 -f "$key"; fi'
     info '  ssh-keygen -E sha256 -lf "$key.pub"'
-    info "  ssh-copy-id -i \"\$key.pub\" -p $port $target"
+    if [ -z "$before" ] && grep -Fxq 'passwordauthentication no' <<<"$config"; then
+        authorize_first_key || return 1
+    else
+        info "  ssh-copy-id -i \"\$key.pub\" -p $port $target"
+    fi
     info "Test a new key-only login. A local key passphrase prompt is normal."
     info "  ssh-keygen -E sha256 -lf \"\$key.pub\" | ssh -F /dev/null -S none -o IdentitiesOnly=yes -o PreferredAuthentications=publickey -i \"\$key\" -p $port $target 'read -r bits fp rest && echo \"\$SSH_CONNECTION \$fp\" > .ssh/${proof##*/}'"
     ask_yes_no "Have you completed the key-only test?" n || return 1
@@ -1530,14 +1689,17 @@ setup_tailscale() {
         fi
         sudo systemctl enable --now tailscaled || return 1
         if [ "$(ts_state)" != Running ]; then
-            info "Open the sign-in URL below and approve this server on your tailnet."
+            info "Starting Tailscale. If sign-in is required, a private link will appear below."
             ts_login || return 1
+        else
+            ok "Tailscale is already connected. No new sign-in is needed."
         fi
     fi
     if ! ip=$(tailscale ip -4 2>/dev/null) || [ -z "$ip" ] || ! tailnet_ready "$ip"; then
         failmsg "No connected tailscale0 interface. Run interactively to install and sign in."
         return 1
     fi
+    ok "Connected to Tailscale at $ip."
     [ "$CHECK_ONLY" -eq 1 ] || section "2/5  Check SSH and HTTPS listeners"
     if ! config=$(sudo -n sshd -T); then
         failmsg "Cannot inspect OpenSSH. Verify sudo access and the sshd configuration."
@@ -1600,7 +1762,70 @@ setup_tailscale() {
     fi
 }
 
+# Only account provisioning runs as root. Restart to rebuild all HOME-based
+# paths and discard root's environment, including agent tokens and SSH agents.
+setup_install_user() {
+    local name group home source_text cmd
+    if ((NO_INPUT || CHECK_ONLY || RESTORE || RESTORE_LIST)) || ! is_tty; then
+        failmsg "Run as a regular user. Account creation requires an interactive install."
+        return 2
+    fi
+    section "Root session detected"
+    info "Agents run under a regular account. Setup needs sudo for Tailscale and SSH lockdown."
+    info "Keep this root session open until you have tested the new user's SSH login."
+    if ! ask_yes_no "Create a new user with sudo access and continue as that user?" n; then
+        info "Nothing changed. Run the installer as an existing regular user instead."
+        return 0
+    fi
+    for cmd in sudo runuser useradd passwd usermod getent; do
+        have "$cmd" || { failmsg "Install $cmd before creating a user."; return 1; }
+    done
+    if getent group sudo >/dev/null; then
+        group=sudo
+    elif getent group wheel >/dev/null; then
+        group=wheel
+    else
+        failmsg "No sudo or wheel group found. Configure a regular admin account first."
+        return 1
+    fi
+    while :; do
+        printf '    New username (blank cancels): '
+        IFS= read -r name || return 0
+        [ -n "$name" ] || return 0
+        if [[ ! $name =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+            warn "Use up to 32 lowercase letters, digits, underscores or hyphens. Start with a letter or underscore."
+            continue
+        fi
+        home=/home/$name
+        if id -u "$name" >/dev/null 2>&1 || [ -e "$home" ] || [ -L "$home" ]; then
+            warn "That account or home already exists. Choose a new name or cancel and log in as that user."
+            continue
+        fi
+        break
+    done
+    source_text=${BASH_EXECUTION_STRING:-}
+    if [ -z "$source_text" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
+        source_text=$(cat -- "${BASH_SOURCE[0]}") || return 1
+    fi
+    [ -n "$source_text" ] || { failmsg "Download the script and run it from a terminal."; return 1; }
+    info "Creating $name with home $home. Set the account password for sudo."
+    useradd -m -d "$home" -s /bin/bash "$name" || return 1
+    if ! passwd "$name" || ! usermod -aG "$group" "$name"; then
+        failmsg "Account $name was created but setup is incomplete. Finish its password and sudo setup before retrying."
+        return 1
+    fi
+    ok "Created $name and added it to $group. Root's keys and credentials were not copied."
+    info "Continuing as $name. Quitting later will leave this account in place."
+    cd "$home" || return 1
+    exec runuser -u "$name" -- env -i HOME="$home" USER="$name" LOGNAME="$name" SHELL=/bin/bash \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        TERM="${TERM:-dumb}" LANG="${LANG:-C}" NO_COLOR="${NO_COLOR:-}" \
+        SSH_CONNECTION="${SSH_CONNECTION:-}" AH_TAILSCALE_WAIT="$TS_WAIT" AH_VERBOSE="$VERBOSE" \
+        /bin/bash -c "$source_text" bash "$@"
+}
+
 main() {
+    local -a original_args=("$@")
     while [ $# -gt 0 ]; do
         case "$1" in
             --tailscale)  TAILSCALE=1 ;;
@@ -1649,9 +1874,15 @@ main() {
         done
     done
 
-    if [ "$(id -u)" -eq 0 ]; then
-        failmsg "do not run this as root — every harness installs into \$HOME"
-        exit 2
+    if ((EUID == 0)); then
+        if ((DRY_RUN && !CHECK_ONLY && !RESTORE && !RESTORE_LIST)); then
+            info "Preview only. An interactive root install offers to create a regular sudo user."
+            info "Run the preview as that user to inspect their agent installation plan."
+            setup_tailscale
+            return $?
+        fi
+        setup_install_user "${original_args[@]}"
+        return $?
     fi
 
     # Reversibility has to work offline and without curl, so it is handled
@@ -1672,6 +1903,7 @@ main() {
     elif [ "$BACKEND_SET" -eq 0 ] && is_tty; then
         INTERACTIVE=1
     fi
+    if [ "$CHECK_ONLY" -eq 0 ]; then show_lockdown_notice; fi
     if [ "$INTERACTIVE" -eq 1 ]; then choose_install; fi
 
     printf '%s\n' "${C_BOLD}agent harness installer${C_RESET} — Tailscale first, then user-space agents"

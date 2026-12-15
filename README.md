@@ -83,36 +83,45 @@ The installer runs the selected tools under the same Linux account.
 
 ### If your provider gives you root access
 
-On Debian or Ubuntu with sudo installed, create a regular account from the provider console
-or your initial root session. Skip this if you already have a sudo-capable user.
+Run the same command below from an interactive root session. The installer asks
+whether to create a regular account with sudo access. **No** is the default and
+exits without changes. To use an existing account, log in as that user instead.
 
-```bash
-adduser dev
-usermod -aG sudo dev
-```
+1. Choose **yes** and enter an unused username. The installer creates a Bash account
+   with a home directory under `/home`. Enter its password at the system `passwd` prompt.
+2. The installer adds the user to `sudo` or `wheel` and continues under that account
+   with the same installer options. Root’s credentials and SSH keys stay behind.
+3. If SSH passwords are already disabled, paste the **public** key from your client
+   when prompted and compare fingerprints. Test the new login before closing root’s session.
 
-Set up SSH access for `dev` using your provider's key provisioning or an existing trusted
-public key. Verify that you can log in as `dev` and run `sudo -v` before continuing.
-The installer refuses to run as root.
+The account remains if you quit setup later. Root provisioning requires `sudo`,
+`runuser`, standard Linux account tools and a group configured for sudo access.
+Preview, check, restore and unattended runs never create accounts.
 
 ## Install in one command
 
-Run this in a terminal **on the VPS** as your regular user. The command follows `main`.
+Run this in a terminal **on the VPS** as your regular user or from the initial root session. The command follows `main`.
 To review the script or pin a revision first, [download or clone it](#download-or-clone).
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/dazeb/agent-harness-installer/main/install-agent-harnesses.sh)"
 ```
 
-The [startup checklist](#interactive-walkthrough) opens before sudo or server changes.
+After any root account setup, the **Server lockdown** notice appears. Review what will become unreachable
+and make sure you have console access. Press **q** to quit or **Enter** to continue
+to the [startup checklist](#interactive-walkthrough). Continuing past the notice
+does not authorize firewall changes. You confirm those after testing your SSH key.
 All six agents start selected. Press **n** to clear them, move with **↑/↓**, then press
 **Space** to select only what you need. **Enter** continues and **q** quits.
 The security steps apply to every installation, even if you choose only one agent.
 
 ### What happens next
 
-1. **Join your tailnet.** The installer installs Tailscale if needed and starts its daemon.
-   Open the sign-in link on a trusted device and approve the VPS on your network.
+1. **Join your tailnet.** The installer installs Tailscale if needed, starts
+   `tailscaled` and runs `sudo tailscale up` if the server is offline. Open the private
+   sign-in link on your computer or phone, choose your tailnet and approve the VPS.
+   The installer waits up to five minutes and verifies the Tailscale IP before touching
+   SSH. Already connected servers skip sign-in.
 2. **Check the ports.** The installer shows the server's Tailscale IP and SSH ports.
    It stops if SSH or another non-Caddy listener uses TCP 443.
 3. **Test your SSH key.** Run the printed commands **on your computer**. They reuse or
@@ -159,31 +168,37 @@ copy on the VPS. Substitute your selected agent names.
 
 Run `./install-agent-harnesses.sh -i --dry-run` to try the checklist safely.
 All six harnesses start selected by default. The three optional tweaks start off.
+The highlighted row follows your cursor. Filled circles show which options are enabled.
+This example selects Claude and Codex and adds their directories to your login PATH.
 
 ```text
-  Agent harness installer
-    Public: TCP 443 for Caddy HTTPS only. Other inbound services will close.
-    SSH: Tailscale + keys only. Keep your session open until tested.
+   Agent Harness   PREVIEW
+  ────────────────────────────────────────────────────────────────
+  Public     HTTPS on TCP 443 only    Caddy
+  Private    SSH over Tailscale       Keys only
+  Other inbound services will be blocked.
 
   Harnesses   2 of 6 selected
-  > [x] Claude Code (Anthropic)
-    [x] Codex CLI (OpenAI)
-    [ ] OpenCode (Anomaly)
-    [ ] Gemini CLI (Google)
-    [ ] Amp (Sourcegraph)
-    [ ] Pi (Earendil Works)
-
+   ❯ ◉ Claude Code                                    Anthropic
+     ◉ Codex CLI                                         OpenAI
+     ○ OpenCode                                         Anomaly
+     ○ Gemini CLI                                        Google
+     ○ Amp CLI                                      Sourcegraph
+     ○ Pi                                        Earendil Works
   Tweaks
-    [x] Add agent directories to PATH (backs up profiles)
-    [ ] Upgrade selected agents already installed
-    [ ] Show installer logs
-
-  Install method   vendor
-    1 Regular install (vendor)    2 mise (update with mise upgrade)
-
-  Up/Down or j/k move   Space toggle   a all   n none
-  Enter continue        q quit
+     ◉ Update login PATH (back up profiles)
+     ○ Upgrade installed agents
+     ○ Show install logs
+  Method   [*] 1 Regular install    [ ] 2 mise
+  Vendor installers or managed versions with mise upgrade
+  ────────────────────────────────────────────────────────────────
+  ↑↓ or j/k move    Space toggle    a all    n none
+  Enter continue   q quit
 ```
+
+The checklist uses Bash and adapts to the terminal size. Run
+`NO_COLOR=1 ./install-agent-harnesses.sh -i --dry-run` for a monochrome preview.
+Terminals without UTF-8 use ASCII markers. Piped output uses plain text.
 
 Use **↑/↓** or **j/k** to move and **Space** to toggle a row. **a** and **n** change
 only the harnesses. Select at least one. Press **1** for vendor installers or **2** for
@@ -454,7 +469,7 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
 - **Network:** HTTPS access to vendor installers, package registries, and release hosts.
 - **Writable user directories:** installations, optional profile edits, and configuration backups
   need space in your home directory.
-- Not root: the script refuses to run as `root` because every installer writes into `$HOME`.
+- Agents run as a regular user. [Root sessions](#if-your-provider-gives-you-root-access) can create one interactively.
 
 ## Exit codes
 
@@ -462,7 +477,7 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
 |---|---|
 | `0` | requested operation succeeded; install/check verification passed, or a dry run/help/restore completed |
 | `1` | server protection could not be verified, setup stopped, or a requested agent failed verification |
-| `2` | usage error (unknown flag, unknown tool name, missing curl/wget, running as root) |
+| `2` | usage error (unknown flag, unknown tool name, missing curl/wget, unsupported non-interactive root operation) |
 
 ## How headless installs work
 

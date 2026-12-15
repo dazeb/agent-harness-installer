@@ -8,8 +8,7 @@
 # check passed. It is the payload both of the workflow and of ci/run-gate.sh,
 # so a green run here is a green run there.
 #
-# Must run as a non-root user: install-agent-harnesses.sh refuses root by
-# design, and one of the checks asserts exactly that.
+# Exercise the normal user installation path. Test root provisioning with stubs.
 set -uo pipefail
 
 ROOT=$(cd "${1:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd) || exit 1
@@ -31,7 +30,7 @@ bad() {
 }
 
 if [ "$(id -u)" -eq 0 ]; then
-    printf 'gate: run as a normal user, not root (the installer refuses root)\n' >&2
+    printf 'gate: run as a regular user to test the agent installation path\n' >&2
     exit 2
 fi
 
@@ -98,6 +97,57 @@ else
     pass "planned 6 mise specs (amp via npm), nothing installed"
 fi
 
+begin "root account creation requires consent and preserves installer arguments"
+mkdir -p "$WORK/accounts"
+sed '$d' "$SCRIPT" >"$WORK/accounts/functions"
+cat >"$WORK/accounts/runuser" <<'STUBEOF'
+#!/bin/bash
+[[ $1 == -u && $2 == testdev && $3 == -- && $4 == env && $5 == -i &&
+   $6 == HOME=/home/testdev && ${@: -2:1} == --only && ${@: -1} == codex ]]
+STUBEOF
+chmod +x "$WORK/accounts/runuser"
+if (
+    # shellcheck disable=SC1090
+    source "$WORK/accounts/functions"
+    PATH="$WORK/accounts:$PATH"
+    is_tty() { return 0; }
+    have() { return 0; }
+    id() { [ "$2" = root ]; }
+    getent() { [ "$2" = sudo ]; }
+    useradd() { echo "useradd $*" >>"$WORK/accounts/log"; }
+    passwd() { echo "passwd $*" >>"$WORK/accounts/log"; }
+    usermod() { echo "usermod $*" >>"$WORK/accounts/log"; }
+    cd() { [ "$1" = /home/testdev ]; }
+    (setup_install_user <<<n) && [ ! -e "$WORK/accounts/log" ] &&
+        (setup_install_user --only codex <<<$'y\n-invalid\nroot\ntestdev') &&
+        [ "$(cat "$WORK/accounts/log")" = 'useradd -m -d /home/testdev -s /bin/bash testdev
+passwd testdev
+usermod -aG sudo testdev' ]
+) >"$WORK/accounts/output" 2>&1; then
+    pass "decline changed nothing, invalid and existing names rejected, new user resumed setup"
+else
+    bad "unexpected account provisioning flow" "$WORK/accounts/output"
+fi
+
+begin "key-only servers can authorize a new account without root keys"
+if (
+    # shellcheck disable=SC1090
+    source "$WORK/accounts/functions"
+    export HOME="$WORK/accounts/home"
+    mkdir -p "$HOME/.ssh"
+    ssh-keygen -q -t ed25519 -N '' -f "$WORK/accounts/client" || exit 1
+    pub=$(cat "$WORK/accounts/client.pub")
+    ! authorize_first_key <<<'invalid key' &&
+        ! authorize_first_key <<<"$pub"$'\nn' &&
+        [ ! -e "$HOME/.ssh/authorized_keys" ] &&
+        authorize_first_key <<<"$pub"$'\ny' &&
+        [ "$(cut -d' ' -f1,2 "$WORK/accounts/client.pub")" = "$(cat "$HOME/.ssh/authorized_keys")" ]
+) >"$WORK/accounts/key.log" 2>&1; then
+    pass "only the confirmed public key was authorized"
+else
+    bad "first public key enrollment failed" "$WORK/accounts/key.log"
+fi
+
 # --- interactive picker -----------------------------------------------------
 # The picker reads answers from stdin, so a pipe drives it exactly like a human.
 # The point of these checks: the prompt must explain both methods, detect what
@@ -106,6 +156,10 @@ fi
 begin "--interactive: quit leaves everything alone"
 if ! printf 'q\n' | "${CLEAN[@]}" ./"$SCRIPT" --interactive --dry-run >"$WORK/pick-quit.log" 2>&1; then
     bad "quit path exited non-zero" "$WORK/pick-quit.log"
+elif ! grep -q 'SERVER LOCKDOWN' "$WORK/pick-quit.log" ||
+     ! grep -q 'PREVIEW ONLY' "$WORK/pick-quit.log" ||
+     ! grep -q 'Only TCP 443' "$WORK/pick-quit.log"; then
+    bad "missing lockdown or preview notice" "$WORK/pick-quit.log"
 elif ! grep -q 'nothing was changed' "$WORK/pick-quit.log"; then
     bad "no 'nothing was changed' marker" "$WORK/pick-quit.log"
 elif grep -q 'would run' "$WORK/pick-quit.log"; then
@@ -394,6 +448,9 @@ if (
     is_tty() { return 0; }
     PATH="$SECURITY:$PATH"
     export LOG_DIR=$WORK
+    # Simulate a fresh install and a CLI waiting for browser approval.
+    have() { [ "$1" != tailscale ] || [ -f "$WORK/installed" ]; }
+    download() { [ "$1" = https://tailscale.com/install.sh ] && touch "$2"; }
     tailscale() {
         case "$1" in
             status) [ -f "$WORK/enrolled" ] && echo '"BackendState": "Running"' ;;
@@ -402,9 +459,22 @@ if (
     }
     sudo() {
         case "$*" in
-            '-v'|'-n ss -H -ltnp sport = :443'|'systemctl enable --now tailscaled'|'test -x /usr/sbin/nft') return 0 ;;
-            'tailscale up') touch "$WORK/enrolled" ;;
-            '-n sshd -T') echo 'port 2222' ;;
+            '-v'|'-n ss -H -ltnp sport = :443'|'test -x /usr/sbin/nft') return 0 ;;
+            "sh $WORK/tailscale.sh") touch "$WORK/installed" ;;
+            'systemctl enable --now tailscaled') [ -f "$WORK/installed" ] && touch "$WORK/daemon" ;;
+            'tailscale up')
+                [ -f "$WORK/daemon" ] || return 1
+                echo 'https://tailscale.com/help' >&2
+                printf 'To authenticate, visit:\n\n\thttps://login.tailscale.com/a/TESTLINK\n' >&2
+                for _ in {1..100}; do
+                    if grep -q 'https://login.tailscale.com/a/TESTLINK' "$WORK/enroll.log"; then
+                        touch "$WORK/enrolled"
+                        return 0
+                    fi
+                    sleep 0.1
+                done
+                return 1 ;;
+            '-n sshd -T') [ -f "$WORK/enrolled" ] && echo 'port 2222' ;;
             *) return 1 ;;
         esac
     }
@@ -413,9 +483,11 @@ if (
     ssh_guard_active() { return 1; }
     install_ssh_guard() { [ "$1" = 2222 ] && touch "$WORK/locked"; }
     ! setup_tailscale <<<n && [ -f "$WORK/enrolled" ] && [ ! -f "$WORK/locked" ] &&
-        setup_tailscale <<<y && [ -f "$WORK/key-only" ]
+        setup_tailscale <<<y && [ -f "$WORK/key-only" ] &&
+        [ "$(grep -c 'starting login: sudo tailscale up' "$WORK/enroll.log")" -eq 1 ] &&
+        ! grep -q 'https://tailscale.com/help' "$WORK/enroll.log"
 ) >"$WORK/enroll.log" 2>&1; then
-    pass "declining leaves SSH unchanged, confirmation protects the custom port"
+    pass "fresh install showed the login link, waited for approval and skipped repeat login"
 else
     bad "enrollment or confirmation failed" "$WORK/enroll.log"
 fi

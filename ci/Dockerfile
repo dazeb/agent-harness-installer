@@ -4,7 +4,7 @@
 #   docker build -t ah-gate ci/
 #   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/src:ro" ah-gate
 #
-# The gate must not run as root (install-agent-harnesses.sh refuses root), so
+# The gate exercises the regular user installation path, so
 # the image ships a normal user and the runner passes --user anyway.
 FROM debian:trixie-slim
 
