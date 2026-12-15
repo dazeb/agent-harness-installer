@@ -110,6 +110,7 @@ declare -A TOOL_ENV=(
 # (aqua where available, npm otherwise); amp is npm-only and its short name
 # cannot list versions (`mise ls-remote amp` is empty), so it is spelled out.
 declare -A MISE_SPEC=(
+    [node]=node
     [claude]=claude                    # aqua:anthropics/claude-code
     [codex]=codex                      # aqua:openai/codex
     [opencode]=opencode                # aqua:anomalyco/opencode
@@ -445,6 +446,86 @@ download() {
     return 1
 }
 
+node_ready() {
+    local version
+    version=$(node_version) && [[ $version =~ ^[0-9]+[.][0-9]+[.][0-9]+ ]] &&
+        version_ge "$version" "$1" && npm --version >/dev/null 2>&1
+}
+
+# Stage the official Linux distribution beside its destination. Publish only
+# after checking the checksum and running both binaries, never over another tree.
+install_vendor_node() (
+    local arch work file digest base=https://nodejs.org/dist/latest-v24.x
+    case $(uname -m) in
+        x86_64) arch=x64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) failmsg "Install Node.js 24 and npm manually for $(uname -m)."; return 1 ;;
+    esac
+    if [ -e "$NODE_HOME" ] || [ -L "$NODE_HOME" ]; then
+        failmsg "Existing runtime at $NODE_HOME is unusable. Inspect it before reinstalling."
+        return 1
+    fi
+    mkdir -p "${NODE_HOME%/*}" || return 1
+    work=$(mktemp -d "${NODE_HOME%/*}/.node.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    download "$base/SHASUMS256.txt" "$work/checksums" || return 1
+    read -r digest file < <(awk -v arch="$arch" '
+        $2 ~ ("^node-v24[.][0-9]+[.][0-9]+-linux-" arch "[.]tar[.]gz$") {
+            print $1, $2; exit
+        }
+    ' "$work/checksums") || return 1
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    info "Downloading $file from nodejs.org"
+    download "$base/$file" "$work/node.tar.gz" || return 1
+    printf '%s  %s\n' "$digest" "$work/node.tar.gz" | sha256sum --check --status || {
+        failmsg "Node.js checksum verification failed."
+        return 1
+    }
+    tar -xzf "$work/node.tar.gz" -C "$work" || return 1
+    [ -x "$work/${file%.tar.gz}/bin/node" ] && [ -x "$work/${file%.tar.gz}/bin/npm" ] || return 1
+    PATH="$work/${file%.tar.gz}/bin:$PATH"
+    node_ready 24.0.0 || return 1
+    mv -T "$work/${file%.tar.gz}" "$NODE_HOME"
+)
+
+prepare_node() {
+    local minimum
+    if is_selected pi; then
+        minimum=22.19.0
+    elif is_selected gemini; then
+        minimum=20.0.0
+    else
+        return 0
+    fi
+    section "Node.js and npm"
+    if node_ready "$minimum"; then
+        ok "Using Node.js $(node_version) and npm $(npm --version)"
+        return 0
+    fi
+    info "Selected agents need Node.js >= $minimum and npm."
+    if ((DRY_RUN)); then
+        info "Would install Node.js 24 LTS with npm ($BACKEND)."
+        return 0
+    fi
+    info "Installing Node.js 24 LTS with npm for $(id -un) ($BACKEND)."
+    if [ "$BACKEND" = mise ]; then
+        install_via_mise node 24 || return 1
+    else
+        install_vendor_node || return 1
+    fi
+    refresh_path
+    if ! node_ready "$minimum"; then
+        if [ "$BACKEND" = mise ]; then
+            failmsg "mise installed Node but it is not active. Check 'mise current node' and rerun from your home directory."
+        fi
+        return 1
+    fi
+    ok "Node.js $(node_version) and npm $(npm --version) are ready."
+    if [ "$BACKEND" = vendor ]; then
+        info "For the current shell: export PATH=\"$NODE_HOME/bin:\$PATH\""
+    fi
+}
+
 # Pick the interpreter the upstream installer asks for (its shebang).
 installer_interp() {
     local script=$1 first
@@ -598,16 +679,9 @@ install_opencode() {
 }
 
 install_gemini() {
-    # Gemini CLI is npm-only on Linux besides Homebrew; no standalone installer.
-    local nv
-    nv=$(node_version)
-    if [ -n "$nv" ] && ! version_ge "$nv" "20.0.0"; then
-        warn "Gemini CLI needs Node >= 20 (found $nv); skipping npm"
-    elif have npm; then
-        if npm_global_install @google/gemini-cli; then
-            METHOD[gemini]="npm (@google/gemini-cli)"
-            return 0
-        fi
+    if npm_global_install @google/gemini-cli; then
+        METHOD[gemini]="npm (@google/gemini-cli)"
+        return 0
     fi
     if have brew; then
         warn "npm install failed, falling back to Homebrew"
@@ -639,15 +713,6 @@ install_amp() {
 
 install_pi() {
     # Managed installer -> ~/.pi/agent/install plus a symlink in a PATH dir.
-    # It refuses to run without Node >= 22.19 (otherwise it would try to
-    # install Node via apt/sudo, which a headless box without a sudo password
-    # must never attempt from a script).
-    local nv
-    nv=$(node_version)
-    if [ -z "$nv" ] || ! version_ge "$nv" "22.19.0"; then
-        failmsg "Pi needs Node >= 22.19 (found: ${nv:-none}); install Node 22 first (nvm) and re-run"
-        return 1
-    fi
     if run_upstream_installer pi https://pi.dev/install.sh; then
         METHOD[pi]="managed installer (~/.pi/agent)"
         return 0
@@ -679,7 +744,7 @@ mise_which() {
 }
 
 install_via_mise() {
-    local tool=$1 spec=${MISE_SPEC[$1]} log rc
+    local tool=$1 spec=${MISE_SPEC[$1]} version=${2:-latest} log rc
     ensure_log_dir
     log="$LOG_DIR/mise-$tool.log"
 
@@ -687,12 +752,6 @@ install_via_mise() {
         failmsg "mise is not installed (curl https://mise.run | sh), or drop --backend mise"
         return 1
     fi
-    # mise's npm backend shells out to a Node runtime and never adds one itself.
-    if [ "$tool" = "gemini" ] && [ -z "$(node_version)" ]; then
-        failmsg "gemini via mise needs Node for the npm backend (mise use -g node@lts)"
-        return 1
-    fi
-
     # Idempotent: re-running with @latest upgrades, and pins stay editable in
     # config.toml afterwards (mise use -g codex@0.160.0 to roll back).
     # mise rewrites that config file, so snapshot it before handing over.
@@ -700,13 +759,13 @@ install_via_mise() {
         failmsg "refusing to let mise edit its config without a backup"
         return 1
     fi
-    info "mise use -g $spec@latest"
-    run_detached "$log" mise use -g "$spec@latest"
+    info "mise use -g $spec@$version"
+    run_detached "$log" mise use -g "$spec@$version"
     rc=$?
     if [ "$rc" -ne 0 ]; then
         failmsg "mise failed for $tool (log: $log)"
         show_log_tail "$log"
-        if grep -q 'no versions found' "$log" 2>/dev/null; then
+        if [ "$tool" != node ] && grep -q 'no versions found' "$log" 2>/dev/null; then
             # mise's minimum_release_age hides builds that are too new. Amp ships
             # a new build every few hours, so a default mise can see none of them.
             info "mise found no version old enough to install (minimum_release_age)."
@@ -790,7 +849,8 @@ is_selected() {
 # PATH handling
 # ---------------------------------------------------------------------------
 
-PATH_DIRS=("$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.amp/bin" "$HOME/.pi/agent/bin")
+NODE_HOME="$HOME/.local/share/agent-harnesses/node"
+PATH_DIRS=("$NODE_HOME/bin" "$HOME/.local/bin" "$HOME/.opencode/bin" "$HOME/.amp/bin" "$HOME/.pi/agent/bin")
 
 # npm's global bin dir, when it lives under $HOME (nvm, ~/.npm-global, ...):
 # a user-prefix `npm install -g` lands there, not in a fixed PATH_DIRS entry.
@@ -860,6 +920,23 @@ EOF
             ok "patched $t (PATH)"
         fi
 
+        if [ "$BACKEND" = vendor ] && [ -x "$NODE_HOME/bin/node" ] &&
+           ! grep -qF '# >>> agent-harnesses node >>>' "$t" 2>/dev/null; then
+            backup_file "$t" || continue
+            cat >>"$t" <<'EOF'
+
+# >>> agent-harnesses node >>>
+_ah_node="$HOME/.local/share/agent-harnesses/node/bin"
+case ":$PATH:" in
+    *":$_ah_node:"*) ;;
+    *) [ -x "$_ah_node/node" ] && export PATH="$_ah_node:$PATH" ;;
+esac
+unset _ah_node
+# <<< agent-harnesses node <<<
+EOF
+            ok "patched $t (Node.js)"
+        fi
+
         # mise installs outside those dirs, so shell activation is what makes
         # its bin dirs reachable in future shells.
         if [ "$BACKEND" = "mise" ] && ! grep -qF '# >>> agent-harnesses mise >>>' "$t" 2>/dev/null; then
@@ -876,7 +953,7 @@ EOF
             ok "patched $t (mise activate $shellname)"
         fi
     done
-    info "open shells still need: export PATH=\"\$HOME/.local/bin:\$PATH\""
+    info "Open a new login shell to load the updated PATH."
 }
 
 # ---------------------------------------------------------------------------
@@ -1114,6 +1191,9 @@ choose_install() {
     VERBOSE=""
     [ "${checked[n+2]}" -eq 0 ] || VERBOSE=1
     info "Selected: $ONLY"
+    if is_selected gemini || is_selected pi; then
+        info "Node.js and npm will be installed automatically if needed."
+    fi
     [ "$FIX_PATH" -eq 0 ] || info "Selected tweak: update PATH in login profiles"
     [ "$UPGRADE" -eq 0 ] || info "Selected tweak: upgrade installed agents"
     [ -z "$VERBOSE" ] || info "Selected tweak: show installer logs"
@@ -1934,11 +2014,10 @@ main() {
     export npm_config_audit=false
 
     # --check is read-only: do not create ~/.local/bin for it.
-    [ "$CHECK_ONLY" -eq 1 ] || ensure_bin_dir
+    if (( !CHECK_ONLY && !DRY_RUN )); then ensure_bin_dir; fi
     refresh_path
 
     if [ "$INTERACTIVE" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ]; then
-        detect_installed
         prepare_backend
         refresh_path
     fi
@@ -1947,7 +2026,12 @@ main() {
         info "upgrade: re-run installers / re-resolve @latest"
     fi
 
-    local tool bin rc failures=0
+    local tool bin rc failures=0 node_failed=0
+    if [ "$CHECK_ONLY" -eq 0 ] && ! prepare_node; then
+        failmsg "Could not prepare Node.js and npm. Check network access or install Node.js 24 LTS and retry."
+        node_failed=1
+    fi
+    if ((INTERACTIVE)); then detect_installed; fi
     for tool in "${TOOL_ORDER[@]}"; do
         if ! is_selected "$tool"; then
             STATUS[$tool]="skipped"
@@ -1956,6 +2040,13 @@ main() {
 
         bin=${TOOL_BIN[$tool]}
         section "${TOOL_LABEL[$tool]}"
+
+        if ((node_failed)) && [[ $tool == pi || $tool == gemini ]]; then
+            failmsg "Skipping $tool because Node.js setup failed."
+            STATUS[$tool]="failed"
+            failures=$((failures + 1))
+            continue
+        fi
 
         if installed_ok "$tool"; then
             # --check never upgrades: an installed, runnable tool is simply ok.

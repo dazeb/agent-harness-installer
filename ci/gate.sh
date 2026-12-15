@@ -148,6 +148,75 @@ else
     bad "first public key enrollment failed" "$WORK/accounts/key.log"
 fi
 
+begin "Node selection respects versions, npm, skips and preview mode"
+if (
+    # shellcheck disable=SC1090
+    source <(sed '$d' "$SCRIPT")
+    export ONLY SKIP DRY_RUN BACKEND
+    node_version() { printf '%s' "$test_version"; }
+    npm() { [ "$test_npm" = yes ] && echo 11; }
+    install_vendor_node() { echo install >>"$WORK/node-calls"; test_version=24.0.0; test_npm=yes; }
+    refresh_path() { return 0; }
+    test_npm=yes
+    test_version=20.0.0
+    ONLY=gemini
+    prepare_node || exit 1
+    ONLY=gemini,pi
+    SKIP=pi
+    prepare_node || exit 1
+    SKIP=""
+    DRY_RUN=1
+    prepare_node || exit 1
+    DRY_RUN=0
+    [ ! -e "$WORK/node-calls" ] || exit 1
+    prepare_node && prepare_node || exit 1
+    [ "$(wc -l <"$WORK/node-calls")" -eq 1 ] || exit 1
+    test_npm=no
+    ONLY=codex
+    prepare_node && [ "$(wc -l <"$WORK/node-calls")" -eq 1 ] || exit 1
+    ONLY=pi
+    prepare_node && [ "$(wc -l <"$WORK/node-calls")" -eq 2 ] || exit 1
+    test_version=""
+    BACKEND=mise
+    install_via_mise() {
+        [ "$*" = "node 24" ] || return 1
+        test_version=24.0.0
+    }
+    prepare_node && [ "$test_version" = 24.0.0 ]
+) >"$WORK/node-selection.log" 2>&1; then
+    pass "Gemini accepts Node 20, Pi upgrades it once, missing npm triggers setup"
+else
+    bad "unexpected Node setup" "$WORK/node-selection.log"
+fi
+
+begin "vendor Node setup rejects corrupt downloads and verifies the installed tools"
+if (
+    export HOME="$WORK/node-home"
+    mkdir -p "$HOME"
+    # shellcheck disable=SC1090
+    source <(sed '$d' "$SCRIPT")
+    uname() { echo x86_64; }
+    dist=node-v24.1.0-linux-x64
+    mkdir -p "$WORK/$dist/bin"
+    printf '#!/bin/sh\necho v24.1.0\n' >"$WORK/$dist/bin/node"
+    printf '#!/bin/sh\necho 11.0.0\n' >"$WORK/$dist/bin/npm"
+    chmod +x "$WORK/$dist/bin/"*
+    tar -czf "$WORK/$dist.tar.gz" -C "$WORK" "$dist" || exit 1
+    (cd "$WORK" && sha256sum "$dist.tar.gz" >SHASUMS256.txt) || exit 1
+    download() { cp "$WORK/${1##*/}" "$2"; }
+    cp "$WORK/$dist.tar.gz" "$WORK/good.tar.gz"
+    echo corrupt >>"$WORK/$dist.tar.gz"
+    ! install_vendor_node && [ ! -e "$NODE_HOME" ] || exit 1
+    mv "$WORK/good.tar.gz" "$WORK/$dist.tar.gz"
+    install_vendor_node && refresh_path && node_ready 24.0.0 &&
+        [ "$(command -v node)" = "$NODE_HOME/bin/node" ] &&
+        [ "$(command -v npm)" = "$NODE_HOME/bin/npm" ]
+) >"$WORK/node-vendor.log" 2>&1; then
+    pass "verified checksum and user-local Node and npm"
+else
+    bad "vendor Node installation failed" "$WORK/node-vendor.log"
+fi
+
 # --- interactive picker -----------------------------------------------------
 # The picker reads answers from stdin, so a pipe drives it exactly like a human.
 # The point of these checks: the prompt must explain both methods, detect what

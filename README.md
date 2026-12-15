@@ -131,7 +131,8 @@ The security steps apply to every installation, even if you choose only one agen
 4. **Confirm lockdown.** Check that every administrator has a working key. Confirmation
    applies the IPv4 and IPv6 firewall and disables SSH password and keyboard-interactive
    authentication. Declining stops the process but leaves Tailscale and any copied key in place.
-5. **Install the agents.** The installer installs and verifies your selections, applies
+5. **Install the agents.** Selecting Gemini or Pi automatically provisions Node.js and npm
+   if needed. The installer installs and verifies your selections, applies
    your tweaks and prints [sign-in instructions](#authentication-headless). Working tools
    are skipped unless you select upgrades.
 
@@ -224,6 +225,25 @@ and non-interactive sudo access to inspect OpenSSH and nftables. It stops if ver
 Use `--check --tailscale` to inspect the tailnet connection, firewall and OpenSSH settings without changes.
 The existing `--tailscale` flag remains accepted on installs. Tailscale now runs first by default.
 Set `AH_TAILSCALE_WAIT` to change the 300-second login timeout.
+
+### Automatic Node.js setup
+
+Select **Gemini CLI** or **Pi** in the checklist or use `--only gemini,pi`.
+The installer reuses working Node.js and npm when they meet the requirements.
+Gemini needs Node.js 20 or newer. Pi needs 22.19 or newer, so that minimum applies
+when you select both. If necessary, setup installs **Node.js 24 LTS with npm** once
+before running the agent installers.
+
+- **Vendor** downloads the official Linux x64 or ARM64 archive from nodejs.org,
+  verifies its SHA-256 checksum and extracts it to `~/.local/share/agent-harnesses/node`.
+  System packages stay untouched. Select **Update login PATH** or use `--fix-path`
+  to make the runtime available in new login shells.
+- **mise** runs `mise use -g node@24` after backing up your global mise configuration.
+  A project-specific version can override the global setting. Run from your home
+  directory if the selected version is unavailable.
+
+`--dry-run` previews setup. `--check` and selections that exclude both agents
+never install Node.js.
 
 ### Supported agents
 
@@ -403,7 +423,7 @@ What it costs:
 
 - mise becomes a dependency (`curl https://mise.run | sh`, or apt/brew): a bare box that has none
   fails fast with that hint rather than silently falling back.
-- the npm backend shells out to Node, so Gemini needs a Node runtime in mise's resolution too.
+- The npm backend uses Node. If you select Amp without Gemini or Pi, provide Node and npm yourself.
 - the registry can lag a vendor release, and `ls-remote` is blind for npm-only names like Amp.
 - mise's `minimum_release_age` hides builds that are too new. Amp publishes every few hours, so on a
   default mise `--backend mise` can fail for Amp with `no versions found`. The installer says so and
@@ -461,9 +481,8 @@ Idempotent: tools that already answer `--version` are skipped (or upgraded with 
   `ssh-keygen`, `timeout`, `ss` and `ip` (iproute2). Install nftables first on distributions without apt. Use kernel-mode Tailscale
   with the `tailscale0` interface and a Tailscale IPv4 address.
 - **Downloads:** curl or wget for local-script runs; the one-liner specifically requires curl.
-- **Node/npm:** the vendor path checks Node >= 20 for Gemini and Node >= 22.19 for Pi. npm
-  fallbacks also need Node/npm; the required version can depend on the downloaded package.
-  The script does not provision Node.
+- **Node/npm:** [automatic for Gemini and Pi](#automatic-nodejs-setup). Vendor setup uses
+  `tar`, `gzip` and `sha256sum`. Other agents’ npm fallbacks require Node and npm on PATH.
 - **mise:** required for explicit `--backend mise` runs. The interactive picker can offer to
   install it; Gemini and Amp use npm-based mise specs and need Node/npm available.
 - **Network:** HTTPS access to vendor installers, package registries, and release hosts.
@@ -491,8 +510,7 @@ interactive prompts with a consistent execution environment:
   `DEBIAN_FRONTEND=noninteractive` are exported for children;
 - the installer's `--no-modify-path` / `--prefix` style flags are used where they exist, and PATH is
   rebuilt and re-exported after each install instead of relying on a login shell;
-- after server setup, agent installers run without sudo. The script checks Pi's Node prerequisite
-  before running its upstream installer;
+- after server setup, the Node.js and agent installers run without sudo;
 - dangling `~/.local/bin/<tool>` and `~/bin/<tool>` symlinks left by an older npm or git install are
   pruned before installing, because they make "installer succeeded" look truthful while
   `command -v` resolves to nothing.
@@ -529,7 +547,7 @@ agent request after login to verify access (normal provider usage charges may ap
 | Installer seems to hang | read the log in the printed log directory. Version/help probes have timeouts; upstream install processes have no overall timeout. Interrupt with Ctrl-C if needed; the script forwards termination to the active installer |
 | `installer reported success but <bin> is not runnable` | usually a dangling shim: `command -v <bin>; ls -l "$(command -v <bin>)"`. Re-run the script — it prunes dangling links before installing |
 | Wrong version or unexpected binary | compare `command -v <tool>` with `mise ls -g` and the executable locations printed by the installer. Remove the duplicate through its owning installer |
-| Gemini or Pi fails its Node prerequisite | Gemini checks Node >= 20; Pi checks >= 22.19. Install a suitable Node runtime and npm, then rerun with `--only gemini` or `--only pi` |
+| Gemini or Pi fails its Node prerequisite | Check access to nodejs.org, run `node -v` and `npm -v`, and inspect `mise current node` if using mise. Retry from your home directory |
 | New shell does not see a tool | rerun with `--fix-path` and the same backend, then open a login shell. Check `command -v <tool>` and the printed executable locations |
 | The brew fallback fires in a container | it is the last resort for Gemini only; if Homebrew exists but its registry is unreachable, `--skip gemini` and install via npm |
 
@@ -576,6 +594,8 @@ For npm installs, use `npm uninstall -g <package>` with the package from the
 and use `mise uninstall <tool>` for the versions you no longer need.
 For native installs, follow the owning tool's uninstall instructions and use the printed
 executable location to identify its files.
+
+The vendor Node.js directory can also contain globally installed npm packages. Check `npm prefix -g` and `npm list -g` before removing it.
 
 Agent directories can contain credentials, settings, and history as well as program files.
 Back up anything you need before deleting them. `--restore` only restores the configuration
